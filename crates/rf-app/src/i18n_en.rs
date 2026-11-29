@@ -2325,4 +2325,6 @@ pub const EN: &[(&str, &str)] = &[
     ("Dock'taki simgeler sürüklenince yer değiştirmez; yanlışlıkla bozulmaz.", "Dragging the dock's icons does not move them, so their order is not changed by accident."),
     ("Yeni sürüm var:", "New version available:"),
     ("Simgeler büyürken ve sürüklenip bırakılınca yerine kayarken hedefini biraz geçip geri gelir, yay gibi.", "As the icons grow, and as a dragged icon slides into its place, they go a little past where they are going and spring back."),
+    ("Dil değişince göster", "Show the language when it changes"),
+    ("Klavye dili değişince (Win+Boşluk, Alt+Shift ya da başka bir yolla) yeni dilin kısa adı bir anlığına yazı imlecinin yanında, imleç bulunamazsa fare işaretçisinin yanında görünür.", "When the keyboard language changes (Win+Space, Alt+Shift or any other way), the new language's short name shows for a moment next to the text cursor, or next to the mouse pointer when the cursor cannot be found."),
 ];
