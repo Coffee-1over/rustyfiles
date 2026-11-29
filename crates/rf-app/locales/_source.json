@@ -14541,5 +14541,23 @@
   "key": "Pencereler ve düz menüler opak olur, yazılar Windows'un ClearType yumuşatmasıyla çizilir. Yeniden açılan pencerelerde geçerli olur.",
   "tr": "Pencereler ve düz menüler opak olur, yazılar Windows'un ClearType yumuşatmasıyla çizilir. Yeniden açılan pencerelerde geçerli olur.",
   "en": "Windows and solid menus become opaque, and their text is drawn with Windows' ClearType smoothing. Applies to windows opened after the change."
+ },
+ {
+  "id": "45a79fa6",
+  "key": "Gizlenen bulut ve Linux konumları",
+  "tr": "Gizlenen bulut ve Linux konumları",
+  "en": "Hidden cloud and Linux places"
+ },
+ {
+  "id": "bc385a38",
+  "key": "Adı kopyala",
+  "tr": "Adı kopyala",
+  "en": "Copy name"
+ },
+ {
+  "id": "cc8f72d8",
+  "key": "Kapalıyken bir sekme orta tıklamayla veya Ctrl+W ile kapatılır.",
+  "tr": "Kapalıyken bir sekme orta tıklamayla veya Ctrl+W ile kapatılır.",
+  "en": "When off, a tab is closed with the middle mouse button or Ctrl+W."
  }
 ]
