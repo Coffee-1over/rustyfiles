@@ -95,6 +95,7 @@ pub mod island;
 pub mod launch;
 pub mod layout;
 pub mod magnify;
+pub mod mini;
 pub mod model;
 pub mod monitors;
 pub mod ownpins;
