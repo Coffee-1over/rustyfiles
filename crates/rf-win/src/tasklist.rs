@@ -43,6 +43,22 @@ pub struct Relaunch {
     pub args: String,
     /// `System.AppUserModel.RelaunchDisplayNameResource` when it is a plain name (not a `@file,-id` reference).
     pub name: Option<String>,
+    /// `System.AppUserModel.RelaunchIconResource`: the icon the window asks its button to show (a file and an index), when that file
+    /// is on the disk. A browser gives each of its profiles one (Chrome: the profile's `Google Profile.ico`), and Windows' taskbar
+    /// shows it; the program's own icon made every profile look the same.
+    pub icon: Option<(PathBuf, i32)>,
+}
+
+/// An icon resource as the shell writes it: `file,index` (a negative index is a resource id), the file perhaps in quotes or after an
+/// `@`, and a bare file meaning index 0. `None` for an empty one.
+pub fn icon_resource_of(text: &str) -> Option<(PathBuf, i32)> {
+    let s = text.trim().trim_start_matches('@');
+    let (file, index) = match s.rsplit_once(',') {
+        Some((f, i)) if i.trim().parse::<i32>().is_ok() => (f, i.trim().parse().ok()?),
+        _ => (s, 0),
+    };
+    let file = file.trim().trim_matches('"');
+    (!file.is_empty()).then(|| (PathBuf::from(file), index))
 }
 
 /// A relaunch command line's program and arguments: the program ends with its `.exe` and may stand in quotes. `None` for a command
@@ -56,7 +72,7 @@ pub fn relaunch_of(command: &str, name: Option<String>) -> Option<Relaunch> {
     }
     let args = line[end..].trim_start_matches('"').trim().to_string();
     let name = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty() && !n.starts_with('@'));
-    Some(Relaunch { program: PathBuf::from(program), args, name })
+    Some(Relaunch { program: PathBuf::from(program), args, name, icon: None })
 }
 
 impl Task {
@@ -125,7 +141,9 @@ pub fn process_exe_path(pid: u32) -> Option<PathBuf> {
 /// whose program is on the disk; else none).
 fn identity_of(h: HWND) -> (Option<String>, Option<Relaunch>) {
     use windows::Win32::Foundation::PROPERTYKEY;
-    use windows::Win32::Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchCommand, PKEY_AppUserModel_RelaunchDisplayNameResource};
+    use windows::Win32::Storage::EnhancedStorage::{
+        PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchCommand, PKEY_AppUserModel_RelaunchDisplayNameResource, PKEY_AppUserModel_RelaunchIconResource,
+    };
     use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
     use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
     unsafe {
@@ -140,7 +158,11 @@ fn identity_of(h: HWND) -> (Option<String>, Option<Relaunch>) {
         let id = text(&PKEY_AppUserModel_ID);
         let relaunch = text(&PKEY_AppUserModel_RelaunchCommand)
             .and_then(|c| relaunch_of(&c, text(&PKEY_AppUserModel_RelaunchDisplayNameResource)))
-            .filter(|r| r.program.is_file());
+            .filter(|r| r.program.is_file())
+            .map(|mut r| {
+                r.icon = text(&PKEY_AppUserModel_RelaunchIconResource).and_then(|t| icon_resource_of(&t)).filter(|(f, _)| f.is_file());
+                r
+            });
         (id, relaunch)
     }
 }
@@ -460,7 +482,19 @@ mod helper_tests {
 mod known_tests {
     use std::path::PathBuf;
 
-    use super::{Task, relaunch_of, with_known};
+    use super::{Task, icon_resource_of, relaunch_of, with_known};
+
+    #[test]
+    fn a_relaunch_icon_is_a_file_and_an_index() {
+        // (as Chrome writes it for a profile)
+        let chrome = r"C:\Users\u\AppData\Local\Google\Chrome\User Data\Profile 2\Google Profile.ico,0";
+        assert_eq!(icon_resource_of(chrome), Some((PathBuf::from(r"C:\Users\u\AppData\Local\Google\Chrome\User Data\Profile 2\Google Profile.ico"), 0)));
+        assert_eq!(icon_resource_of(r#"@"C:\a\b.dll",-101"#), Some((PathBuf::from(r"C:\a\b.dll"), -101)));
+        assert_eq!(icon_resource_of(r"C:\a\b.ico"), Some((PathBuf::from(r"C:\a\b.ico"), 0)), "no index: the first");
+        assert_eq!(icon_resource_of(r"C:\a,b\c.ico"), Some((PathBuf::from(r"C:\a,b\c.ico"), 0)), "a comma in the path is no index");
+        assert_eq!(icon_resource_of("  "), None);
+        assert_eq!(icon_resource_of(",3"), None);
+    }
 
     #[test]
     fn a_relaunch_command_is_a_program_and_its_arguments() {
