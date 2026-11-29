@@ -834,6 +834,8 @@ pub struct Settings {
     pub theme_folder: String,
     /// The terminal button on each folder's tab. Issue 119: it was in the way of clicks on narrow tabs.
     pub tab_terminal_button: bool,
+    /// The close button on each tab (issue 357: off, a tab is closed by the middle button or Ctrl+W, and its name has the room).
+    pub tab_close_button: bool,
     /// Typing in a folder's list filters it by name (the filter bar opens with the letters); off: typing selects the item whose
     /// name starts with them. Issue 106.
     pub type_to_filter: bool,
@@ -1266,6 +1268,7 @@ impl Default for Settings {
             catch_explorer_windows: false,
             theme_folder: String::new(),
             tab_terminal_button: true,
+            tab_close_button: true,
             preview_details: true,
             type_to_filter: false,
             double_click_up: true,

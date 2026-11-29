@@ -14022,5 +14022,23 @@
   "key": "Her zaman kopyala",
   "tr": "Her zaman kopyala",
   "en": "Always copy"
+ },
+ {
+  "id": "bc385a38",
+  "key": "Adı kopyala",
+  "tr": "Adı kopyala",
+  "en": "Copy name"
+ },
+ {
+  "id": "de1da14b",
+  "key": "Sekmelerde kapatma düğmesi",
+  "tr": "Sekmelerde kapatma düğmesi",
+  "en": "Close button on tabs"
+ },
+ {
+  "id": "cc8f72d8",
+  "key": "Kapalıyken bir sekme orta tıklamayla veya Ctrl+W ile kapatılır.",
+  "tr": "Kapalıyken bir sekme orta tıklamayla veya Ctrl+W ile kapatılır.",
+  "en": "When off, a tab is closed with the middle mouse button or Ctrl+W."
  }
 ]
