@@ -14163,5 +14163,23 @@
   "key": "bu metin seçilen Git programına güvenle verilemez",
   "tr": "bu metin seçilen Git programına güvenle verilemez",
   "en": "this text can't be passed safely to the chosen Git program"
+ },
+ {
+  "id": "45a79fa6",
+  "key": "Gizlenen bulut ve Linux konumları",
+  "tr": "Gizlenen bulut ve Linux konumları",
+  "en": "Hidden cloud and Linux places"
+ },
+ {
+  "id": "bc385a38",
+  "key": "Adı kopyala",
+  "tr": "Adı kopyala",
+  "en": "Copy name"
+ },
+ {
+  "id": "cc8f72d8",
+  "key": "Kapalıyken bir sekme orta tıklamayla veya Ctrl+W ile kapatılır.",
+  "tr": "Kapalıyken bir sekme orta tıklamayla veya Ctrl+W ile kapatılır.",
+  "en": "When off, a tab is closed with the middle mouse button or Ctrl+W."
  }
 ]
