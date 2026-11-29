@@ -2396,5 +2396,15 @@
  "5a520a49": "Pārslēgt cilnes ar Ctrl+1–9",
  "67c42259": "Ctrl+1–8 pārslēdz uz attiecīgo cilni; Ctrl+9 pārslēdz uz pēdējo vai 9. cilni.",
  "6c618e39": "Ctrl+9 pārslēdz uz pēdējo cilni",
- "b1ad206c": "Ja izslēgts, Ctrl+9 pārslēdz uz 9. cilni."
+ "b1ad206c": "Ja izslēgts, Ctrl+9 pārslēdz uz 9. cilni.",
+ "45a79fa6": "Paslēptās mākoņa un Linux vietas",
+ "bc385a38": "Kopēt nosaukumu",
+ "cc8f72d8": "Ja izslēgts, cilni aizver ar peles vidējo pogu vai Ctrl+W.",
+ "781d7d7b": "Izslēgts: Dock vienmēr tiek rādīts. Slēpt: Dock gaida zem ekrāna apakšmalas, parādās, kad rādītājs sasniedz apakšējo malu, un atkal pazūd, kad rādītājs to atstāj; tas neatņem vietu logiem. Samazināt: Dock paliek savā vietā, samazinās līdz ceturtdaļai sava izmēra un kļūst puscaurspīdīgs; tas atgūst pilnu izmēru, kad rādītājs pietuvojas, un logiem atņem tikai savu šauro joslu.",
+ "668300b4": "Samazināt",
+ "d1a430c4": "Rādīt valodu, kad tā mainās",
+ "b229d62f": "Kad mainās tastatūras valoda (Win+Atstarpe, Alt+Shift vai jebkādā citā veidā), jaunās valodas īsais nosaukums uz brīdi parādās blakus teksta kursoram vai blakus peles rādītājam, ja kursoru nevar atrast.",
+ "371f6a77": "Sistēmas skaņas",
+ "a6eabdbb": "Skaļuma poga atver lietotņu mikseri",
+ "b10b3ed5": "Noklikšķinot uz Dock skaļuma pogas, tiek atvērts vadības centrs ar izvērstu lietotņu skaļumu: katra izvades ierīce ar savu līmeni, un zem tās lietotnes, kas atskaņo šajā ierīcē, katra ar savu ikonu un savu līmeni. Peles ritenītis virs pogas joprojām maina sistēmas skaļumu. Tikai tad, kad tiek izmantots rustyfiles vadības centrs."
 }
