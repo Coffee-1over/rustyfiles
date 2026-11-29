@@ -2320,5 +2320,15 @@
  "82813838": "Ang ginagawa ng drag na walang Ctrl o Shift. Laging kinokopya ang Ctrl, laging inililipat ang Shift.",
  "92e6a753": "Gaya ng Windows: ilipat sa parehong drive, kopyahin sa iba",
  "a229717d": "Laging ilipat",
- "b1599cfc": "Laging kopyahin"
+ "b1599cfc": "Laging kopyahin",
+ "bc385a38": "Kopyahin ang pangalan",
+ "de1da14b": "Button ng pagsara sa mga tab",
+ "cc8f72d8": "Kapag naka-off, isinasara ang tab gamit ang gitnang button ng mouse o Ctrl+W.",
+ "781d7d7b": "Naka-off: palaging ipinapakita ang Dock. Itago: naghihintay ang Dock sa ilalim ng ibabang gilid ng screen, umaakyat kapag naabot ng pointer ang ibabang gilid at umaalis muli kapag iniwan ito ng pointer; hindi ito kumukuha ng espasyo sa mga window. Paliitin: nananatili ang Dock sa kinalalagyan nito, lumiliit sa sangkapat ng laki nito at nagiging kalahating transparent; bumabalik ito sa buong laki kapag lumapit ang pointer, at ang makitid na guhit lang nito ang kinukuha sa mga window.",
+ "668300b4": "Paliitin",
+ "d1a430c4": "Ipakita ang wika kapag nagbago ito",
+ "b229d62f": "Kapag nagbago ang wika ng keyboard (Win+Space, Alt+Shift o anumang ibang paraan), sandaling lumalabas ang maikling pangalan ng bagong wika sa tabi ng text cursor, o sa tabi ng pointer ng mouse kapag hindi mahanap ang cursor.",
+ "371f6a77": "Mga tunog ng system",
+ "a6eabdbb": "Binubuksan ng volume button ang app mixer",
+ "b10b3ed5": "Ang pag-click sa volume button ng Dock ay nagbubukas ng control centre na nakalabas ang volume ng mga app: bawat output device na may sariling level, at sa ilalim nito ang mga app na tumutugtog sa device na iyon, bawat isa ay may sariling icon at level. Binabago pa rin ng mouse wheel sa ibabaw ng button ang volume ng system. Habang ginagamit lang ang control centre ng rustyfiles."
 }

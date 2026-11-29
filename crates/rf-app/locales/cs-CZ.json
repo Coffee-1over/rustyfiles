@@ -2320,5 +2320,15 @@
  "82813838": "Co dělá přetažení bez Ctrl nebo Shift. Ctrl vždy kopíruje, Shift vždy přesouvá.",
  "92e6a753": "Jako Windows: na stejném disku přesouvat, na jiný kopírovat",
  "a229717d": "Vždy přesouvat",
- "b1599cfc": "Vždy kopírovat"
+ "b1599cfc": "Vždy kopírovat",
+ "bc385a38": "Zkopírovat název",
+ "de1da14b": "Tlačítko zavření na kartách",
+ "cc8f72d8": "Když je vypnuto, karta se zavírá prostředním tlačítkem myši nebo klávesami Ctrl+W.",
+ "781d7d7b": "Vypnuto: Dock je vždy zobrazen. Skrýt: Dock čeká pod dolním okrajem obrazovky, vysune se, když ukazatel dosáhne dolního okraje, a znovu zmizí, když ho ukazatel opustí; oknům nezabírá žádné místo. Zmenšit: Dock zůstane na místě, zmenší se na čtvrtinu své velikosti a stane se poloprůhledným; do plné velikosti se vrátí, když se ukazatel přiblíží, a oknům zabírá jen svůj úzký pruh.",
+ "668300b4": "Zmenšit",
+ "d1a430c4": "Zobrazit jazyk při jeho změně",
+ "b229d62f": "Když se změní jazyk klávesnice (Win+Mezerník, Alt+Shift nebo jakkoli jinak), u textového kurzoru se na okamžik zobrazí zkratka nového jazyka, nebo u ukazatele myši, pokud textový kurzor nelze najít.",
+ "371f6a77": "Systémové zvuky",
+ "a6eabdbb": "Tlačítko hlasitosti otevře směšovač aplikací",
+ "b10b3ed5": "Kliknutí na tlačítko hlasitosti v Docku otevře ovládací centrum s rozbalenou hlasitostí aplikací: každé výstupní zařízení s vlastní úrovní a pod ním aplikace, které na tomto zařízení přehrávají, každá se svou ikonou a vlastní úrovní. Kolečko myši nad tlačítkem dál mění hlasitost systému. Jen když se používá ovládací centrum z rustyfiles."
 }
