@@ -192,7 +192,11 @@ impl FolderView {
             crate::shell_view::copy_items(cx, self.selection_shell(), kind == rf_win::fileops::Transfer::Move);
             return;
         }
-        let paths = self.selection_paths();
+        self.paths_to_clipboard(self.selection_paths(), kind, cx);
+    }
+
+    /// Cut or Copy of `paths` (the selection's, or the item a menu was opened on where there is no listing: Home's recent list).
+    pub(crate) fn paths_to_clipboard(&mut self, paths: Vec<PathBuf>, kind: Transfer, cx: &mut Context<Self>) {
         if paths.is_empty() {
             return;
         }
@@ -255,7 +259,10 @@ impl FolderView {
     }
 
     pub fn copy_path_with(&mut self, quoted: bool, cx: &mut Context<Self>) {
-        let paths = self.selection_paths();
+        self.copy_paths_with(&self.selection_paths(), quoted, cx)
+    }
+
+    pub(crate) fn copy_paths_with(&self, paths: &[PathBuf], quoted: bool, cx: &mut Context<Self>) {
         let q = |s: String| if quoted { format!("\"{s}\"") } else { s };
         let text = if paths.is_empty() {
             self.current_dir().map(|d| q(d.to_string_lossy().into_owned())).unwrap_or_default()
@@ -265,10 +272,9 @@ impl FolderView {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
-    /// "Copy name" (issue 348): the selected items' names with their extensions, one a line; the folder's own name when nothing is
-    /// selected.
-    pub fn copy_names(&mut self, cx: &mut Context<Self>) {
-        let paths = self.selection_paths();
+    /// "Copy name" (issue 348): the names of `paths` (the menu's items) with their extensions, one a line; the folder's own name when
+    /// there are none.
+    pub(crate) fn copy_names_of(&self, paths: &[PathBuf], cx: &mut Context<Self>) {
         let name = |p: &std::path::Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
         let text = if paths.is_empty() {
             self.current_dir().map(|d| name(&d)).unwrap_or_default()
@@ -281,8 +287,11 @@ impl FolderView {
     /// Files' "Rotate left / right" on the selected images (JPEG: orientation tag only, others
     /// rotated losslessly through WIC). The list reloads; new thumbnails follow the new mtime.
     pub fn rotate_selection(&mut self, clockwise: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let paths: Vec<PathBuf> = self
-            .selection_paths()
+        self.rotate_paths(self.selection_paths(), clockwise, window, cx)
+    }
+
+    pub(crate) fn rotate_paths(&mut self, paths: Vec<PathBuf>, clockwise: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let paths: Vec<PathBuf> = paths
             .into_iter()
             .filter(|p| rf_win::rotate::can_rotate(p) && crate::archive_view::split(p).is_none())
             .collect();
@@ -1408,13 +1417,16 @@ impl FolderView {
         if paths.is_empty() {
             paths.extend(self.current_dir());
         }
+        self.properties_of(paths, cx);
+    }
+
+    pub(crate) fn properties_of(&self, paths: Vec<PathBuf>, cx: &mut App) {
         crate::properties_view::open(paths, self.images.clone(), cx);
     }
 
-    /// Opens the selected files with one of the user's own programs for their type (a row of "Open with"; Settings > File types).
+    /// Opens `files` (the menu's) with one of the user's own programs for their type (a row of "Open with"; Settings > File types).
     /// A program that cannot be started is told to the user: this was asked for by name.
-    pub fn open_selection_in(&mut self, program: String, window: &mut Window, cx: &mut Context<Self>) {
-        let files = self.selection_paths();
+    pub(crate) fn open_paths_in(&mut self, files: Vec<PathBuf>, program: String, window: &mut Window, cx: &mut Context<Self>) {
         if files.is_empty() {
             return;
         }
@@ -1450,10 +1462,15 @@ impl FolderView {
 
     pub fn open_with(&self) {
         if let Some(p) = self.selection_paths().into_iter().next() {
-            rf_win::sta::run(move |_| {
-                let _ = rf_win::shell::open_with(&p);
-            });
+            Self::open_with_path(p);
         }
+    }
+
+    /// Windows' "Open with" dialog for one item, on the shell thread.
+    pub fn open_with_path(p: PathBuf) {
+        rf_win::sta::run(move |_| {
+            let _ = rf_win::shell::open_with(&p);
+        });
     }
 }
 

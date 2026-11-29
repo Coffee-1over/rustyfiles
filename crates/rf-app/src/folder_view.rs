@@ -4931,6 +4931,18 @@ impl FolderView {
         .detach();
     }
 
+    /// Opens an item of Home's recent list as a double click on its row does: a folder here, a file with its program (in the Open
+    /// dialog: picked).
+    pub(crate) fn open_recent(&mut self, target: PathBuf, is_dir: bool, cx: &mut Context<Self>) {
+        if is_dir {
+            self.navigate(Location::Path(target), cx);
+        } else if self.picking {
+            cx.emit(FolderEvent::Picked(vec![target]));
+        } else {
+            open_in_background(target, cx);
+        }
+    }
+
     pub fn open_selected(&mut self, cx: &mut Context<Self>) {
         let sel: Vec<u32> = match self.cursor.and_then(|c| self.visible.get(c)).copied() {
             Some(c) if self.selected.len() <= 1 => vec![c],
@@ -6542,46 +6554,14 @@ impl FolderView {
                             crate::ops::drag_paths_out(vec![path]);
                         }
                     }))
-                    // a right click: the item selected and Windows' menu for it (copy, delete, Open with, Properties…), issue 440
+                    // a right click: the item selected and the menu a folder shows for it, with "Open file location" (issue 440)
                     .on_mouse_down(MouseButton::Right, {
                         let target = target.clone();
-                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
                             this.home_selected = Some(target.clone());
                             cx.notify();
-                            let path = target.clone();
-                            let shift = unsafe {
-                                windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT.0 as i32) < 0
-                            };
-                            // "Open file location" above Windows' items, as in Explorer's Recent and in search results: the recent
-                            // list's items are in many folders, and the list alone does not say which
-                            const OPEN_LOCATION: u32 = 1;
-                            let extra = [rf_win::ctxmenu::ExtraItem { id: OPEN_LOCATION, label: t!("Dosya konumunu aç").to_string(), enabled: true }];
-                            let (tx, rx) = futures::channel::oneshot::channel();
-                            let shown = path.clone();
-                            rf_win::sta::run(move |owner| {
-                                let mut pt = windows::Win32::Foundation::POINT::default();
-                                unsafe {
-                                    let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
-                                }
-                                let outcome = rf_win::ctxmenu::show_for_one(owner, &shown, (pt.x, pt.y), shift, &extra);
-                                if let Err(e) = &outcome {
-                                    log::warn!("recent item menu: {e:#}");
-                                }
-                                let _ = tx.send(outcome.ok());
-                            });
-                            cx.spawn(async move |this, cx| {
-                                if let Ok(Some(rf_win::ctxmenu::MenuOutcome::Custom(OPEN_LOCATION))) = rx.await
-                                    && let (Some(parent), Some(name)) = (path.parent(), path.file_name())
-                                {
-                                    let (parent, name) = (parent.to_path_buf(), name.to_string_lossy().into_owned());
-                                    let _ = this.update(cx, |v, cx| {
-                                        v.set_reselect(name);
-                                        v.navigate(Location::Path(parent), cx);
-                                    });
-                                }
-                            })
-                            .detach();
+                            this.show_recent_menu(target.clone(), is_dir, window, cx);
                         })
                     })
                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
@@ -6598,21 +6578,17 @@ impl FolderView {
                             cx.notify();
                             return;
                         }
-                        if is_dir {
-                            this.navigate(Location::Path(target.clone()), cx);
-                        } else if this.picking {
-                            // the Open dialog (the owner: "aç penceresinde ana sayfada son kullanılanlarda dosya seçilemiyor. direkt
-                            // açıyor"): a click shows the file selected in its folder, as a click in the list selects it; a double
-                            // click picks it, as in the list
-                            if ev.click_count() >= 2 {
-                                cx.emit(FolderEvent::Picked(vec![target.clone()]));
-                            } else if let (Some(dir), Some(name)) = (target.parent(), target.file_name()) {
+                        // the Open dialog (the owner: "aç penceresinde ana sayfada son kullanılanlarda dosya seçilemiyor. direkt açıyor"): a
+                        // click shows the file selected in its folder, as a click in the list selects it; a double click picks it, as in
+                        // the list
+                        if !is_dir && this.picking && ev.click_count() < 2 {
+                            if let (Some(dir), Some(name)) = (target.parent(), target.file_name()) {
                                 this.set_reselect(name.to_string_lossy().into_owned());
                                 this.navigate(Location::Path(dir.to_path_buf()), cx);
                             }
-                        } else {
-                            open_in_background(target.clone(), cx);
+                            return;
                         }
+                        this.open_recent(target.clone(), is_dir, cx);
                     })),
             );
         }
