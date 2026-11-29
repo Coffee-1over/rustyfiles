@@ -67,6 +67,16 @@ fn cursor() -> (i32, i32) {
     (pt.x, pt.y)
 }
 
+/// What an item menu is opened on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MenuFor {
+    /// The listing's selection.
+    Selection,
+    /// An item of Home's recent list, which is no row of a listing (whether it is a folder is what the list knows). Like a search
+    /// result it is in a folder of its own, and the commands are given its path, as there is no selection to read it from.
+    Recent { is_dir: bool },
+}
+
 impl FolderView {
     /// Opens our context menu for the selection (or the folder background) at the mouse.
     pub fn show_context_menu(&mut self, background: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -90,8 +100,55 @@ impl FolderView {
         let items = if background { Vec::new() } else { self.selection_paths() };
         let Some(dir) = self.menu_dir(&items) else { return };
         let background = background || items.is_empty();
+        self.show_fluent_menu(background, dir, items, MenuFor::Selection, window, cx);
+    }
+
+    /// The right-click menu of an item of Home's recent list: the one a folder shows for that item, with "Open file location" as in
+    /// search results. It was Windows' own, so Home's menu was not the menu of every folder. Shift+right-click and the setting for the
+    /// classic menu give Windows' menu, as in a folder.
+    pub(crate) fn show_recent_menu(&mut self, path: PathBuf, is_dir: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let shift = shift_down();
+        if shift || cx.global::<crate::settings::Settings>().menu.always_classic {
+            self.show_recent_native_menu(path, shift, cx);
+            return;
+        }
+        // (a drive's root is in no folder: it is its own)
+        let dir = path.parent().unwrap_or(&path).to_path_buf();
+        self.show_fluent_menu(false, dir, vec![path], MenuFor::Recent { is_dir }, window, cx);
+    }
+
+    /// Windows' menu for an item of Home's recent list, with "Open file location" above Windows' items, as in Explorer's Recent: the
+    /// list's items are in many folders, and the list alone does not say which.
+    fn show_recent_native_menu(&mut self, path: PathBuf, extended: bool, cx: &mut Context<Self>) {
+        const OPEN_LOCATION: u32 = 1;
+        let extra = [rf_win::ctxmenu::ExtraItem { id: OPEN_LOCATION, label: t!("Dosya konumunu aç").to_string(), enabled: true }];
+        let (tx, rx) = oneshot::channel();
+        let shown = path.clone();
+        rf_win::sta::run(move |owner| {
+            let outcome = rf_win::ctxmenu::show_for_one(owner, &shown, cursor(), extended, &extra);
+            if let Err(e) = &outcome {
+                log::warn!("recent item menu: {e:#}");
+            }
+            let _ = tx.send(outcome.ok());
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some(MenuOutcome::Custom(OPEN_LOCATION))) = rx.await
+                && let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+            {
+                let (parent, name) = (parent.to_path_buf(), name.to_string_lossy().into_owned());
+                let _ = this.update(cx, |v, cx| {
+                    v.set_reselect(name);
+                    v.navigate(Location::Path(parent), cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Our menu for `items` (none: the background of `dir`), the shell's items loaded on its worker meanwhile.
+    fn show_fluent_menu(&mut self, background: bool, dir: PathBuf, items: Vec<PathBuf>, on: MenuFor, window: &mut Window, cx: &mut Context<Self>) {
         let me = cx.entity().downgrade();
-        let menu = if background { self.background_menu(&me, &dir, cx) } else { self.items_menu(&me, &dir, &items, cx) };
+        let menu = if background { self.background_menu(&me, &dir, cx) } else { self.items_menu(&me, &dir, &items, on, cx) };
         // "Show more options": held back where it came back empty the last time for the same kind of item, so that it does not show
         // for a moment and go (issue 368); it is added when something comes after all. (Not with the shell's items in the menu
         // itself: there is no row to hold back.) It is taken out before the menu's window is made: taken out after, the window
@@ -113,6 +170,8 @@ impl FolderView {
         let send_to = !background && send_to_fits(&items, cx);
         let drives = if send_to { self.send_to_drives(cx) } else { Vec::new() };
         let send_items = items.clone();
+        // ("Choose another app" when the shell gives no Open with: for the items the menu was opened for)
+        let open_items = items.clone();
         // the packaged apps' commands of Windows 11's new menu (issue 107), read on the worker with their icons
         let pkg_items = if background { vec![dir.clone()] } else { items.clone() };
         let (tx, rx) = oneshot::channel();
@@ -145,14 +204,14 @@ impl FolderView {
                 let (more, open_with, new) = match result {
                     Ok((session, shell)) => {
                         let ours: Vec<String> = if send_to { targets.iter().map(|(t, _)| t.name.clone()).collect() } else { Vec::new() };
-                        split_shell_items(&me, session, shell, background, &ours, cx)
+                        split_shell_items(&me, session, shell, background, &ours, &open_items, cx)
                     }
                     Err(e) => {
                         log::warn!("shell menu: {e}");
                         (Pending::Failed, Pending::Failed, Pending::Failed)
                     }
                 };
-                let open_with = with_own_programs(&me, own, open_with);
+                let open_with = with_own_programs(&me, own, open_with, send_items.clone());
                 let more = with_packaged(packaged, more, cx.global::<crate::settings::Settings>().menu.prefer_classic_commands);
                 if let Pending::Ready(v) = &more {
                     remember_more(more_key.clone(), v.is_empty());
@@ -177,39 +236,55 @@ impl FolderView {
         .detach();
     }
 
-    fn quick_clipboard(&self, me: &Me, with_items: bool) -> Vec<Quick> {
+    /// The buttons at the top of the menu, for `items` (none: the folder's background).
+    fn quick_clipboard(&self, me: &Me, items: &[PathBuf], on: MenuFor) -> Vec<Quick> {
         let paste_ok = rf_win::clipboard::can_paste();
-        if !with_items {
+        if items.is_empty() {
             return vec![
                 Quick::new(L::ClipboardPaste, t!("Yapıştır  (Ctrl+V)"), paste_ok, act(me, |v, w, cx| v.paste(w, cx))),
                 Quick::new(L::Wrench, t!("Özellikler  (Alt+Enter)"), true, act(me, |v, _, cx| v.folder_properties(cx))),
             ];
         }
-        vec![
-            Quick::new(L::Scissors, t!("Kes  (Ctrl+X)"), true, act(me, |v, w, cx| v.copy_to_clipboard(Transfer::Move, w, cx))),
-            Quick::new(L::Copy, t!("Kopyala  (Ctrl+C)"), true, act(me, |v, w, cx| v.copy_to_clipboard(Transfer::Copy, w, cx))),
-            Quick::new(
+        let (cut, copy, share, gone, props) = (items.to_vec(), items.to_vec(), items.to_vec(), items.to_vec(), items.to_vec());
+        let mut quick = vec![
+            Quick::new(L::Scissors, t!("Kes  (Ctrl+X)"), true, act(me, move |v, _, cx| v.paths_to_clipboard(cut.clone(), Transfer::Move, cx))),
+            Quick::new(L::Copy, t!("Kopyala  (Ctrl+C)"), true, act(me, move |v, _, cx| v.paths_to_clipboard(copy.clone(), Transfer::Copy, cx))),
+        ];
+        // (Home's recent item has no folder open to paste into, and no row to rename in)
+        if on == MenuFor::Selection {
+            quick.push(Quick::new(
                 L::ClipboardPaste,
                 t!("Yapıştır  (Ctrl+V)"),
                 paste_ok,
                 act(me, |v, w, cx| if v.selected_is_single_dir() { v.paste_into_selected(w, cx) } else { v.paste(w, cx) }),
-            ),
-            Quick::new(L::TextCursorInput, t!("Yeniden adlandır  (F2)"), true, act(me, |v, w, cx| v.rename_selection(w, cx))),
-            Quick::new(L::Share2, t!("Paylaş"), true, act(me, |v, w, cx| v.share(w, cx))),
-            Quick::new(L::Trash, t!("Sil  (Del)"), true, act(me, |v, w, cx| v.delete_selected(false, w, cx))),
-            Quick::new(L::Wrench, t!("Özellikler  (Alt+Enter)"), true, act(me, |v, _, cx| v.properties(cx))),
-        ]
+            ));
+            quick.push(Quick::new(L::TextCursorInput, t!("Yeniden adlandır  (F2)"), true, act(me, |v, w, cx| v.rename_selection(w, cx))));
+        }
+        quick.extend([
+            Quick::new(L::Share2, t!("Paylaş"), true, move |w, cx| crate::share::open(crate::look::window::hwnd_of(w), share.clone(), cx)),
+            Quick::new(L::Trash, t!("Sil  (Del)"), true, act(me, move |v, w, cx| v.delete_paths(gone.clone(), false, w, cx))),
+            Quick::new(L::Wrench, t!("Özellikler  (Alt+Enter)"), true, act(me, move |v, _, cx| v.properties_of(props.clone(), cx))),
+        ]);
+        quick
     }
 
-    fn items_menu(&self, me: &Me, dir: &std::path::Path, items: &[PathBuf], cx: &mut Context<Self>) -> Menu {
-        let single_dir = items.len() == 1 && self.selected_is_single_dir();
+    fn items_menu(&self, me: &Me, dir: &std::path::Path, items: &[PathBuf], on: MenuFor, cx: &mut Context<Self>) -> Menu {
+        let single_dir = items.len() == 1
+            && match on {
+                MenuFor::Selection => self.selected_is_single_dir(),
+                MenuFor::Recent { is_dir } => is_dir,
+            };
+        let listed = on == MenuFor::Selection;
+        // items in many folders: search results, a tag's, Home's recent one
+        let many = self.is_search() || !listed;
         // one archive that opens like a folder: it can open in a new tab or window too (Discord, 2026-11-20)
         let single_archive = items.len() == 1
             && !single_dir
             && cx.global::<crate::settings::Settings>().browse_archives
-            && items[0].exists()
-            && crate::archive_view::is_browsable(&items[0]);
-        let has_files = !self.selected_is_single_dir() || items.len() > 1;
+            // (the name first: a recent item on an offline share must not hold the UI thread in a stat)
+            && crate::archive_view::is_browsable(&items[0])
+            && items[0].exists();
+        let has_files = !single_dir || items.len() > 1;
         let target_dir = if single_dir { items[0].clone() } else { dir.to_path_buf() };
         let prefs = cx.global::<crate::settings::Settings>();
         let (mp, show_flatten, explorer_theme) = (prefs.menu.clone(), prefs.show_flatten, prefs.windows_file_explorer_theme);
@@ -242,11 +317,17 @@ impl FolderView {
         let mut open_row = None;
         if mp.open {
             open_row = Some(v.len());
-            v.push(Item::action(t!("Aç"), open_icon, act(me, |v, _, cx| v.open_selected(cx))).hint("Enter"));
+            v.push(match on {
+                MenuFor::Selection => Item::action(t!("Aç"), open_icon, act(me, |v, _, cx| v.open_selected(cx))).hint("Enter"),
+                MenuFor::Recent { is_dir } => {
+                    let p = items[0].clone();
+                    Item::action(t!("Aç"), open_icon, act(me, move |v, _, cx| v.open_recent(p.clone(), is_dir, cx)))
+                }
+            });
         }
         // a shortcut's "Open file location" right under Open, as in Explorer (issue 317): its target's folder, with the target selected.
         // (In search results the same words already open the folder the shortcut itself is in: there only that one is offered.)
-        if items.len() == 1 && !in_archive && !self.is_search() && items[0].extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+        if items.len() == 1 && !in_archive && !many && items[0].extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
             let link = items[0].clone();
             v.push(Item::action(t!("Dosya konumunu aç"), icon(L::FolderOpen), act(me, move |_, _, cx| {
                 let link = link.clone();
@@ -308,7 +389,7 @@ impl FolderView {
                 click: None,
             });
         }
-        if explorer_theme && rf_win::clipboard::can_paste() {
+        if explorer_theme && listed && rf_win::clipboard::can_paste() {
             v.push(
                 Item::action(
                     t!("Yapıştır"),
@@ -322,7 +403,7 @@ impl FolderView {
         if send_to_fits(items, cx) {
             v.push(Item::Sub { hint: None, label: t!("Gönder").into(), icon: icon(L::Send), items: Sub::Pending { key: "sendto", fallback: None }, click: None });
         }
-        if self.is_search() && items.len() == 1 {
+        if many && items.len() == 1 {
             let p = items[0].clone();
             v.push(Item::action(t!("Dosya konumunu aç"), icon(L::FolderOpen), act(me, move |v, _, cx| {
                 if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
@@ -333,25 +414,30 @@ impl FolderView {
         }
         v.push(Item::Separator);
         if mp.copy_path {
-            v.push(Item::action(t!("Öğe yolunu kopyala"), icon(L::ClipboardCopy), act(me, |v, _, cx| v.copy_path(cx))).hint("Ctrl+Shift+C"));
-            v.push(Item::action(t!("Adı kopyala"), icon(L::ClipboardCopy), act(me, |v, _, cx| v.copy_names(cx))));
+            let (paths, names) = (items.to_vec(), items.to_vec());
+            v.push(Item::action(t!("Öğe yolunu kopyala"), icon(L::ClipboardCopy), act(me, move |v, _, cx| v.copy_paths_with(&paths, false, cx))).hint("Ctrl+Shift+C"));
+            v.push(Item::action(t!("Adı kopyala"), icon(L::ClipboardCopy), act(me, move |v, _, cx| v.copy_names_of(&names, cx))));
         }
         // The commands seldom needed come with Shift held (Shift+right click, Shift+F10), as Explorer's extended commands do, or always
         // with Settings › General › "Always show every command" (the user, 2026-11-30: the menus were too long).
         let full = shift_down() || cx.global::<crate::settings::Settings>().menu_show_all;
         if full && !in_archive {
-            v.push(Item::action(t!("Çoğalt"), icon(L::CopyPlus), act(me, |v, _, cx| v.duplicate_selected(cx))).hint("Ctrl+Alt+D"));
+            // (the copy goes beside the item, into the folder that is open: Home's recent item is in none)
+            if listed {
+                v.push(Item::action(t!("Çoğalt"), icon(L::CopyPlus), act(me, |v, _, cx| v.duplicate_selected(cx))).hint("Ctrl+Alt+D"));
+            }
             // which programs hold these open (the reason a delete or a move says another program uses a file)
             let held = items.to_vec();
             v.push(Item::action(t!("Kullanan programlar"), icon(L::Lock), act(me, move |v, w, cx| v.show_lockers(held.clone(), w, cx))));
             // past the Recycle Bin, as Shift+Delete (issue 458: it was only the shortcut)
-            v.push(Item::action(t!("Kalıcı olarak sil"), icon(L::TrashOff), act(me, |v, w, cx| v.delete_selected(true, w, cx))).hint("Shift+Del"));
+            let gone = items.to_vec();
+            v.push(Item::action(t!("Kalıcı olarak sil"), icon(L::TrashOff), act(me, move |v, w, cx| v.delete_paths(gone.clone(), true, w, cx))).hint("Shift+Del"));
         }
         if full && mp.create_shortcut && !in_archive {
             let link_items = items.to_vec();
             v.push(Item::action(t!("Kısayol oluştur"), icon(L::Link), move |_, _| create_shortcuts(link_items.clone())));
         }
-        if full && !self.is_search() && !in_archive {
+        if full && !many && !in_archive {
             let sel = items.to_vec();
             v.push(Item::action(t!("Seçimle klasör oluştur"), icon(L::FolderInput), act(me, move |v, _, cx| v.folder_with_selection(sel.clone(), cx))));
         }
@@ -406,9 +492,10 @@ impl FolderView {
         let type_from = v.len();
         if !items.is_empty() && items.iter().all(|p| rf_win::rotate::can_rotate(p) && crate::archive_view::split(p).is_none()) {
             // one row, two halves: left and right (the user, 2026-11-30)
+            let (left, right) = (items.to_vec(), items.to_vec());
             v.push(Item::Pair {
-                left: crate::fluent_menu::Half::new(t!("Sola döndür"), L::RotateCcw, act(me, |v, w, cx| v.rotate_selection(false, w, cx))),
-                right: crate::fluent_menu::Half::new(t!("Sağa döndür"), L::RotateCw, act(me, |v, w, cx| v.rotate_selection(true, w, cx))),
+                left: crate::fluent_menu::Half::new(t!("Sola döndür"), L::RotateCcw, act(me, move |v, w, cx| v.rotate_paths(left.clone(), false, w, cx))),
+                right: crate::fluent_menu::Half::new(t!("Sağa döndür"), L::RotateCw, act(me, move |v, w, cx| v.rotate_paths(right.clone(), true, w, cx))),
             });
         }
         if items.len() == 1 {
@@ -583,7 +670,7 @@ impl FolderView {
         if mp.tags && !in_archive {
             v.push(Item::sub(t!("Etiketler"), icon(L::Tag), tag_items(me, items, cx)));
         }
-        if mp.select {
+        if mp.select && listed {
             v.push(Item::sub(t!("Seç"), icon(L::SquareCheck), select_items(me, true)));
         }
         if full && mp.shelf && !in_archive {
@@ -593,7 +680,7 @@ impl FolderView {
         if !in_archive && crate::ferry::running(cx) {
             v.push(Item::sub(t!("Ferry ile gönder"), icon(L::Send), crate::ferry::menu_items(items, cx)));
         }
-        if items.len() > 1 && !self.is_search() && !in_archive {
+        if items.len() > 1 && !many && !in_archive {
             let b = items.to_vec();
             v.push(Item::action(t!("Toplu yeniden adlandır…"), icon(L::PencilLine), act(me, move |_, _, cx| cx.emit(FolderEvent::BulkRename(b.clone())))).hint("F2"));
         }
@@ -624,9 +711,10 @@ impl FolderView {
             click: None,
         });
         if explorer_theme && mp.properties {
-            v.push(Item::action(t!("Özellikler"), icon(L::Wrench), act(me, |v, _, cx| v.properties(cx))).hint("Alt+Enter"));
+            let props = items.to_vec();
+            v.push(Item::action(t!("Özellikler"), icon(L::Wrench), act(me, move |v, _, cx| v.properties_of(props.clone(), cx))).hint("Alt+Enter"));
         }
-        let mut quick = self.quick_clipboard(me, true);
+        let mut quick = self.quick_clipboard(me, items, on);
         if explorer_theme {
             quick.retain(|q| !matches!(q.icon, L::ClipboardPaste | L::Wrench));
         }
@@ -716,7 +804,7 @@ impl FolderView {
         }
         v.push(Item::Separator);
         v.push(Item::Sub { hint: None, label: t!("Diğer seçenekleri göster").into(), icon: icon(L::Ellipsis), items: Sub::Pending { key: "more", fallback: None }, click: None });
-        Menu { quick: self.quick_clipboard(me, false), items: v }
+        Menu { quick: self.quick_clipboard(me, &[], MenuFor::Selection), items: v }
     }
 
     /// F2 from the menu: bulk rename for several items, inline for one.
@@ -894,7 +982,7 @@ impl FolderView {
                 cx.spawn(async move |_, cx| {
                     let Ok(Some((session, shell))) = rx.await else { return };
                     let _ = cx.update(|cx| {
-                        if let (_, _, Pending::Ready(items)) = split_shell_items(&me, session, shell, true, &[], cx) {
+                        if let (_, _, Pending::Ready(items)) = split_shell_items(&me, session, shell, true, &[], &[], cx) {
                             if let Some(m) = weak.upgrade() {
                                 m.update(cx, |m, cx| m.set_root((*items).clone(), cx));
                             }
@@ -1542,7 +1630,7 @@ fn send_to_items(targets: Vec<SendTarget>, drives: Vec<(PathBuf, String, L)>, it
 
 /// "Open with", with the user's own programs for the file's type first (in their order), then what Windows offers. Without a list
 /// for the type the submenu is Windows' alone. The programs are there also when the shell's part failed.
-fn with_own_programs(me: &Me, own: Vec<OwnProgram>, rest: Pending) -> Pending {
+fn with_own_programs(me: &Me, own: Vec<OwnProgram>, rest: Pending, files: Vec<PathBuf>) -> Pending {
     if own.is_empty() {
         return rest;
     }
@@ -1551,7 +1639,8 @@ fn with_own_programs(me: &Me, own: Vec<OwnProgram>, rest: Pending) -> Pending {
         .map(|(program, picture)| {
             let picture = picture.as_ref().and_then(crate::image_cache::to_render_image).map(MenuIcon::Image).unwrap_or_else(|| icon(L::AppWindow));
             let label = rf_core::openrules::program_label(&program);
-            Item::action(label, picture, act(me, move |v, window, cx| v.open_selection_in(program.clone(), window, cx)))
+            let files = files.clone();
+            Item::action(label, picture, act(me, move |v, window, cx| v.open_paths_in(files.clone(), program.clone(), window, cx)))
         })
         .collect();
     if let Pending::Ready(more) = &rest
@@ -1599,7 +1688,15 @@ mod send_to_tests {
     }
 }
 
-fn split_shell_items(me: &Me, session: u64, shell: Vec<ShellItem>, background: bool, send_to_names: &[String], cx: &mut App) -> (Pending, Pending, Pending) {
+fn split_shell_items(
+    me: &Me,
+    session: u64,
+    shell: Vec<ShellItem>,
+    background: bool,
+    send_to_names: &[String],
+    items: &[PathBuf],
+    cx: &mut App,
+) -> (Pending, Pending, Pending) {
     let is_hidden = |it: &ShellItem| !it.verb.is_empty() && HIDDEN_VERBS.contains(&it.verb.to_ascii_lowercase().as_str());
     let has_child_verb = |it: &ShellItem, verb: &str| it.children.iter().any(|c| c.verb.eq_ignore_ascii_case(verb));
 
@@ -1628,7 +1725,14 @@ fn split_shell_items(me: &Me, session: u64, shell: Vec<ShellItem>, background: b
 
     let open_with = match open_with {
         Some(v) => Pending::Ready(Rc::new(to_items(me, session, &tidy(v), cx))),
-        None => Pending::Ready(Rc::new(vec![Item::action(t!("Başka bir uygulama seç"), icon(L::LayoutGrid), act(me, |v, _, _| v.open_with()))])),
+        None => {
+            let first = items.first().cloned();
+            Pending::Ready(Rc::new(vec![Item::action(t!("Başka bir uygulama seç"), icon(L::LayoutGrid), act(me, move |_, _, _| {
+                if let Some(p) = first.clone() {
+                    crate::folder_view::FolderView::open_with_path(p);
+                }
+            }))]))
+        }
     };
     let new = match new.filter(|_| background) {
         Some(v) => {
