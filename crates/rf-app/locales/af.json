@@ -2353,5 +2353,7 @@
  "371f6a77": "Stelselklanke",
  "a6eabdbb": "Volumeknoppie maak die programmenger oop",
  "b10b3ed5": "'n Klik op die Dock se volumeknoppie maak die beheersentrum oop met die programvolumes uitgevou: elke uitvoertoestel met sy eie vlak, en daaronder die programme wat op daardie toestel speel, elk met sy ikoon en sy eie vlak. Die muiswiel oor die knoppie verander steeds die stelselvolume. Slegs terwyl die rustyfiles-beheersentrum gebruik word.",
- "125e8b42": "Profiele"
+ "125e8b42": "Profiele",
+ "47b03eea": "Outomaties versteek met beweging",
+ "963199b9": "Met outomaties versteek aan, verdwyn die dock nie skielik nie: die eilande gly onder die onderkant van die skerm in terwyl hulle vervaag, en kom op dieselfde manier terug wanneer die aanwyser daar kom. Af: die dock verdwyn en verskyn in 'n oomblik."
 }

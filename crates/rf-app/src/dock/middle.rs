@@ -37,7 +37,7 @@ use gpui_kit::*;
 use rf_win::dock::hover::Slot;
 use rf_win::dock::layout::{ICON_REST, MIDDLE_HEIGHT, radius};
 use rf_win::dock::magnify::{self, Frame, Presence};
-use rf_win::dock::{DockItem, IconSource, PinnedApp, Place, hit, model};
+use rf_win::dock::{DockItem, IconSource, PinnedApp, Place, hit, model, slide};
 use rf_win::tasklist::Task;
 
 use super::backdrop::IslandGlass;
@@ -1354,8 +1354,20 @@ impl Render for MiddleIsland {
             super::thin::fit_glass(&mut glass_px, bottom_px, &sq, scale, full_px);
             glass_px[3] / env.scale
         };
-        let parts = hit::parts(glass_px, rf_win::dock::layout::px(radius(), scale) as f32, &boxes, (vw * scale).round() as i32, (vh * scale).round() as i32);
-        host::set_middle_frame(mon, &self.glass, glass_px, parts, cx);
+        // Auto-hide's motion (`rf_win::dock::slide`; 1 and nothing changes unless it is chosen): the glass goes down out of the window
+        // and fades, the part of the window that takes the pointer with it, and the contents go down with it and fade a little ahead.
+        // This island draws the motion for all three (the side islands follow in `host::set_side_squeeze`).
+        let shown = host::shown_on(mon, cx);
+        if host::sliding_on(mon, cx) {
+            window.request_animation_frame();
+        }
+        let window_h_px = (vh * scale).round();
+        let down_px = slide::offset(slide::travel(glass_px, window_h_px), shown);
+        let glass_px = slide::glass(glass_px, window_h_px, shown);
+        let boxes: Vec<[f32; 4]> = if down_px > 0.0 { boxes.into_iter().map(|[x, y, w, h]| [x, y + down_px, w, h]).collect() } else { boxes };
+        let content = slide::content_opacity(shown);
+        let parts = hit::parts(glass_px, rf_win::dock::layout::px(radius(), scale) as f32, &boxes, (vw * scale).round() as i32, window_h_px as i32);
+        host::set_middle_frame(mon, &self.glass, glass_px, slide::glass_opacity(shown), parts, cx);
         // side islands that are as tall as the dock (a setting) are as low as it is while it is thin
         host::set_side_squeeze(mon, &sq, cx);
 
@@ -1537,6 +1549,8 @@ impl Render for MiddleIsland {
         });
         div()
             .size_full()
+            .when(down_px > 0.0, |d| d.relative().top(px(down_px / env.scale)))
+            .when(content < 1.0, |d| d.opacity(content))
             .text_size(u(13.))
             .text_color(pal.text().hsla())
             .children(fill)

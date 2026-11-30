@@ -1019,6 +1019,10 @@ pub struct Settings {
     /// With auto-hide on: the dock hides only while a window lies where it stands, and comes back up when that window is minimised,
     /// closed or moved away (off: it hides whenever the pointer leaves it). A user on Discord, 2026-11-20.
     pub dock_autohide_windows: bool,
+    /// With auto-hide on: the islands slide down below the screen's edge and fade as they go, and come back up the same way, instead
+    /// of vanishing and appearing in one frame (off: the pop auto-hide always had; also with the app's animations off or the
+    /// Dock's performance mode on). A user asked for the dock to come and go as a Mac's does (`rf_win::dock::slide`).
+    pub dock_autohide_motion: bool,
     /// The dock's islands on a solid fill instead of the glass (off; issue 113).
     pub dock_opaque: bool,
     /// The glass's tone follows what is behind it (on): light glass with dark text over a bright page. Off: the theme alone decides,
@@ -1383,6 +1387,7 @@ impl Default for Settings {
             dock_side_tall: false,
             dock_autohide: false,
             dock_autohide_windows: false,
+            dock_autohide_motion: false,
             dock_opaque: false,
             dock_adaptive_tone: true,
             dock_performance: false,
@@ -2373,6 +2378,19 @@ mod dock_tests {
             let s = Settings::parse_lenient(&format!("dock_autohide = {text}\nshow_hidden = true\n")).unwrap();
             assert!(!s.dock_autohide && s.show_hidden, "{text}");
         }
+    }
+
+    /// Auto-hide's motion is a choice of its own: off by default and for a file from before it, so the dock pops as it always did.
+    #[test]
+    fn auto_hide_slides_only_for_a_user_who_asked_for_it() {
+        assert!(!Settings::default().dock_autohide_motion);
+        assert!(!Settings::parse_lenient("dock_autohide = true\n").unwrap().dock_autohide_motion, "a file from before it: off");
+        let s = Settings::parse_lenient("dock_autohide = true\ndock_autohide_motion = true\n").unwrap();
+        assert!(s.dock_autohide && s.dock_autohide_motion);
+        let back = Settings::parse_lenient(&toml::to_string_pretty(&s).unwrap()).unwrap();
+        assert!(back.dock_autohide_motion);
+        let s = Settings::parse_lenient("dock_autohide_motion = \"yes\"\nshow_hidden = true\n").unwrap();
+        assert!(!s.dock_autohide_motion && s.show_hidden, "a wrong value: the default, and the rest of the file is kept");
     }
 
     /// The volume symbol opens the mixer only for a user who asked for it: off by default and for a file from before it.

@@ -2353,5 +2353,7 @@
  "371f6a77": "Systemljud",
  "a6eabdbb": "Volymknappen öppnar appmixern",
  "b10b3ed5": "Ett klick på volymknappen i Dock öppnar kontrollcentret med appvolymerna utfällda: varje utgångsenhet med sin egen nivå och under den apparna som spelar upp på den enheten, var och en med sin ikon och sin egen nivå. Mushjulet över knappen ändrar fortfarande systemvolymen. Bara när rustyfiles kontrollcenter används.",
- "125e8b42": "Profiler"
+ "125e8b42": "Profiler",
+ "47b03eea": "Automatiskt döljande med rörelse",
+ "963199b9": "Med automatiskt döljande på försvinner docken inte på en gång: öarna glider ner under skärmens nederkant medan de bleknar, och kommer tillbaka samma väg när pekaren kommer. Av: docken döljs och visas på ett ögonblick."
 }
