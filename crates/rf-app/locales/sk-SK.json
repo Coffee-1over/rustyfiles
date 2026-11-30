@@ -2406,5 +2406,7 @@
  "371f6a77": "Systémové zvuky",
  "a6eabdbb": "Tlačidlo hlasitosti otvorí zmiešavač aplikácií",
  "b10b3ed5": "Kliknutie na tlačidlo hlasitosti v Docku otvorí ovládacie centrum s rozbalenými hlasitosťami aplikácií: každé výstupné zariadenie s vlastnou úrovňou a pod ním aplikácie, ktoré na tomto zariadení prehrávajú, každá so svojou ikonou a vlastnou úrovňou. Koliesko myši nad tlačidlom naďalej mení hlasitosť systému. Iba keď sa používa ovládacie centrum rustyfiles.",
- "125e8b42": "Profily"
+ "125e8b42": "Profily",
+ "47b03eea": "Automatické skrývanie s pohybom",
+ "963199b9": "Pri zapnutom automatickom skrývaní dok nezmizne naraz: ostrovy zídu pod spodný okraj obrazovky a pritom blednú, a keď príde kurzor, vrátia sa rovnakou cestou. Keď je vypnuté, dok sa skryje a zobrazí okamžite."
 }

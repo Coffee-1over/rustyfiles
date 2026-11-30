@@ -2406,5 +2406,7 @@
  "371f6a77": "Mga tunog ng system",
  "a6eabdbb": "Binubuksan ng volume button ang app mixer",
  "b10b3ed5": "Ang pag-click sa volume button ng Dock ay nagbubukas ng control centre na nakalabas ang volume ng mga app: bawat output device na may sariling level, at sa ilalim nito ang mga app na tumutugtog sa device na iyon, bawat isa ay may sariling icon at level. Binabago pa rin ng mouse wheel sa ibabaw ng button ang volume ng system. Habang ginagamit lang ang control centre ng rustyfiles.",
- "125e8b42": "Mga profile"
+ "125e8b42": "Mga profile",
+ "47b03eea": "Auto-hide na may galaw",
+ "963199b9": "Kapag naka-on ang auto-hide, hindi biglang nawawala ang dock: dumudulas ang mga isla pababa sa ibabang gilid ng screen habang kumukupas, at bumabalik sa parehong daan kapag dumating ang pointer. Kapag naka-off, agad na nagtatago at lumilitaw ang dock."
 }

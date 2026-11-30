@@ -14595,5 +14595,17 @@
   "key": "Profiller",
   "tr": "Profiller",
   "en": "Profiles"
+ },
+ {
+  "id": "47b03eea",
+  "key": "Otomatik gizleme hareketli olsun",
+  "tr": "Otomatik gizleme hareketli olsun",
+  "en": "Auto-hide with motion"
+ },
+ {
+  "id": "963199b9",
+  "key": "Otomatik gizleme açıkken Dock bir anda kaybolmaz: adalar ekranın altına kayarak saydamlaşır ve imleç gelince aynı yoldan geri çıkar. Kapalıyken Dock bir anda saklanır ve çıkar.",
+  "tr": "Otomatik gizleme açıkken Dock bir anda kaybolmaz: adalar ekranın altına kayarak saydamlaşır ve imleç gelince aynı yoldan geri çıkar. Kapalıyken Dock bir anda saklanır ve çıkar.",
+  "en": "With auto-hide on, the dock does not vanish at once: the islands slide below the bottom of the screen as they fade, and come back up the same way when the pointer arrives. Off: the dock hides and appears in an instant."
  }
 ]

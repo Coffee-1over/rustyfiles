@@ -2406,5 +2406,7 @@
  "371f6a77": "Sons do sistema",
  "a6eabdbb": "Botão de volume abre o misturador de aplicações",
  "b10b3ed5": "Um clique no botão de volume do Dock abre o centro de controlo com os volumes das aplicações à vista: cada dispositivo de saída com o seu próprio nível e, por baixo, as aplicações que reproduzem nesse dispositivo, cada uma com o seu ícone e o seu próprio nível. A roda do rato sobre o botão continua a alterar o volume do sistema. Apenas enquanto o centro de controlo do rustyfiles estiver em uso.",
- "125e8b42": "Perfis"
+ "125e8b42": "Perfis",
+ "47b03eea": "Ocultação automática com movimento",
+ "963199b9": "Com a ocultação automática ativa, o Dock não desaparece de repente: as ilhas deslizam para baixo da margem inferior do ecrã enquanto esmorecem, e voltam pelo mesmo caminho quando o ponteiro chega. Desativada, o Dock oculta-se e surge num instante."
 }

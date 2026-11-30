@@ -2406,5 +2406,7 @@
  "371f6a77": "Suoni di sistema",
  "a6eabdbb": "Il pulsante del volume apre il mixer delle app",
  "b10b3ed5": "Un clic sul pulsante del volume del Dock apre il centro di controllo con i volumi delle app espansi: ogni dispositivo di output con il proprio livello e, sotto, le app che riproducono su quel dispositivo, ciascuna con la sua icona e il proprio livello. La rotellina del mouse sul pulsante continua a cambiare il volume di sistema. Solo quando è in uso il centro di controllo di rustyfiles.",
- "125e8b42": "Profili"
+ "125e8b42": "Profili",
+ "47b03eea": "Occultamento automatico con movimento",
+ "963199b9": "Con l'occultamento automatico attivo, il Dock non scompare di colpo: le isole scivolano sotto il bordo inferiore dello schermo mentre svaniscono, e tornano per la stessa strada quando arriva il puntatore. Disattivato, il Dock si nasconde e compare in un istante."
 }
