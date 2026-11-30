@@ -2643,8 +2643,6 @@ impl Workspace {
         let tab_terminal = cx.global::<crate::settings::Settings>().tab_terminal_button;
         // Settings > Appearance > "The folder's path on tabs" (issue 162: "show whatever number of characters it can on the tab")
         let tab_path = cx.global::<crate::settings::Settings>().tab_shows_path;
-        // Settings > Appearance > "Close button on tabs" (issue 357)
-        let tab_close = cx.global::<crate::settings::Settings>().tab_close_button;
         let (name_px, name_style) = (rems(0.875).to_pixels(window.rem_size()), window.text_style());
         let roomy = fit_names || tab_w >= 110.;
         let close_buttons = cx.global::<crate::settings::Settings>().tab_close_buttons;
@@ -2678,7 +2676,7 @@ impl Workspace {
                     None => shown.to_string(),
                 };
                 let name = window.text_system().layout_line(measured.as_str(), name_px, &[name_style.to_run(measured.len())], None).width;
-                let close = if tab_close { 0. } else { TAB_CLOSE_W };
+                let close = if close_buttons { 0. } else { TAB_CLOSE_W };
                 (f32::from(name) + TAB_CHROME_W - close + if term_dir.is_some() { TAB_TERMINAL_W } else { 0. }).clamp(TAB_MIN_W, TAB_MAX_W)
             } else {
                 tab_w
@@ -2800,7 +2798,6 @@ impl Workspace {
                             .rounded(theme::RADIUS_SM)
                             // like Files: every tab shows its close button while there is room
                             .when(!roomy && !active, |d| d.invisible())
-                            .when(!tab_close, |d| d.hidden())
                             .group_hover("tab", |s| s.visible())
                             .hover(|s| s.bg(p.pressed))
                             .child(Icon::new(L::X).size(px(12.)))

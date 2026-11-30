@@ -14555,12 +14555,6 @@
   "en": "Copy name"
  },
  {
-  "id": "cc8f72d8",
-  "key": "Kapalıyken bir sekme orta tıklamayla veya Ctrl+W ile kapatılır.",
-  "tr": "Kapalıyken bir sekme orta tıklamayla veya Ctrl+W ile kapatılır.",
-  "en": "When off, a tab is closed with the middle mouse button or Ctrl+W."
- },
- {
   "id": "d1a430c4",
   "key": "Dil değişince göster",
   "tr": "Dil değişince göster",

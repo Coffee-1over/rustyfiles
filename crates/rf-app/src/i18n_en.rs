@@ -440,8 +440,6 @@ pub const EN: &[(&str, &str)] = &[
     ("Sağ adanın en sağında, zilden sonra ince bir şerit: tıklayınca bütün pencereler küçülür ve masaüstü görünür, bir daha tıklayınca geri gelir.", "A thin strip at the right end of the right island, after the bell: a click minimizes every window and shows the desktop, the next click brings them back."),
     ("Masaüstünü göster", "Show desktop"),
     ("Sekmelerde terminal düğmesi", "Terminal button on tabs"),
-    ("Sekmelerde kapatma düğmesi", "Close button on tabs"),
-    ("Kapalıyken bir sekme orta tıklamayla veya Ctrl+W ile kapatılır.", "When off, a tab is closed with the middle mouse button or Ctrl+W."),
     ("Önizlemede dosya bilgileri", "File details in the preview"),
     ("Bu konumu gizle", "Hide this place"),
     ("Sekmelerde ara", "Search tabs"),
