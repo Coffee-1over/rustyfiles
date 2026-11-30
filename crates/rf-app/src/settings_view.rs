@@ -1816,13 +1816,6 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         ),
         card(
             p,
-            L::X,
-            t!("Sekmelerde kapatma düğmesi"),
-            Some(t!("Kapalıyken bir sekme orta tıklamayla veya Ctrl+W ile kapatılır.")),
-            sw("tab-close", p, s.tab_close_button, |s, v| s.tab_close_button = v),
-        ),
-        card(
-            p,
             L::Activity,
             t!("Animasyonlar"),
             Some(t!("Sekme açılırken ve kapanırken kısa geçişler. Hiçbir işi geciktirmez.")),
