@@ -2330,5 +2330,7 @@
  "371f6a77": "Dźwięki systemowe",
  "a6eabdbb": "Przycisk głośności otwiera mikser aplikacji",
  "b10b3ed5": "Kliknięcie przycisku głośności w Docku otwiera centrum sterowania z rozwiniętą głośnością aplikacji: każde urządzenie wyjściowe z własnym poziomem, a pod nim aplikacje odtwarzające dźwięk na tym urządzeniu, każda z ikoną i własnym poziomem. Kółko myszy nad przyciskiem nadal zmienia głośność systemu. Tylko gdy używane jest centrum sterowania rustyfiles.",
- "125e8b42": "Profile"
+ "125e8b42": "Profile",
+ "47b03eea": "Autoukrywanie z ruchem",
+ "963199b9": "Przy włączonym autoukrywaniu Dock nie znika nagle: wyspy zsuwają się poniżej dolnej krawędzi ekranu, blednąc po drodze, i wracają tą samą drogą, gdy nadejdzie wskaźnik. Wyłączone: Dock chowa się i pojawia w jednej chwili."
 }

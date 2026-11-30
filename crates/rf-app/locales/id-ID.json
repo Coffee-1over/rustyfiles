@@ -2330,5 +2330,7 @@
  "371f6a77": "Suara sistem",
  "a6eabdbb": "Tombol volume membuka mixer aplikasi",
  "b10b3ed5": "Mengeklik tombol volume di Dock akan membuka pusat kontrol dengan volume aplikasi terbuka: setiap perangkat keluaran dengan levelnya sendiri, dan di bawahnya aplikasi yang memutar suara di perangkat itu, masing-masing dengan ikon dan levelnya sendiri. Roda mouse di atas tombol tetap mengubah volume sistem. Hanya saat pusat kontrol rustyfiles digunakan.",
- "125e8b42": "Profil"
+ "125e8b42": "Profil",
+ "47b03eea": "Sembunyi otomatis dengan gerakan",
+ "963199b9": "Dengan sembunyi otomatis aktif, dok tidak menghilang seketika: pulau-pulau meluncur ke bawah tepi bawah layar sambil memudar, dan kembali lewat jalan yang sama saat penunjuk datang. Saat nonaktif, dok bersembunyi dan muncul dalam sekejap."
 }

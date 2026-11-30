@@ -365,6 +365,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Sürdür", "Resume"),
     ("Silinmiş", "Deleted"),
     ("Listeden kaldır", "Remove from list"),
+    ("Otomatik gizleme hareketli olsun", "Auto-hide with motion"),
+    ("Otomatik gizleme açıkken Dock bir anda kaybolmaz: adalar ekranın altına kayarak saydamlaşır ve imleç gelince aynı yoldan geri çıkar. Kapalıyken Dock bir anda saklanır ve çıkar.", "With auto-hide on, the dock does not vanish at once: the islands slide below the bottom of the screen as they fade, and come back up the same way when the pointer arrives. Off: the dock hides and appears in an instant."),
     ("Yalnızca bir pencere Dock'un üstüne gelince gizle", "Hide only when a window covers the dock"),
     ("Otomatik gizleme açıkken Dock yalnızca bir pencere onun durduğu yere uzanınca saklanır; pencere küçültülünce, kapanınca ya da çekilince kendiliğinden geri gelir.", "With auto-hide on, the dock hides only when a window reaches where it stands, and comes back by itself when that window is minimised, closed or moved away."),
     ("Bu adda bir öğe zaten var. Başka bir ad deneyin.", "An item with this name already exists. Try another name."),

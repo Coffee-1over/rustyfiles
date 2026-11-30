@@ -2330,5 +2330,7 @@
  "371f6a77": "Systemlyder",
  "a6eabdbb": "Volumknappen åpner appmikseren",
  "b10b3ed5": "Et klikk på volumknappen i Dock åpner kontrollsenteret med appvolumene utfoldet: hver utdataenhet med sitt eget nivå, og under den appene som spiller av på den enheten, hver med sitt ikon og sitt eget nivå. Musehjulet over knappen endrer fortsatt systemvolumet. Bare når kontrollsenteret fra rustyfiles er i bruk.",
- "125e8b42": "Profiler"
+ "125e8b42": "Profiler",
+ "47b03eea": "Automatisk skjuling med bevegelse",
+ "963199b9": "Med automatisk skjuling på forsvinner ikke docken med ett: øyene glir ned under skjermens nederste kant mens de blekner, og kommer samme vei tilbake når pekeren kommer. Av: docken skjules og vises på et øyeblikk."
 }
