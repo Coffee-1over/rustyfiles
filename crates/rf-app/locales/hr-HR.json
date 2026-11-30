@@ -2353,5 +2353,7 @@
  "371f6a77": "Zvukovi sustava",
  "a6eabdbb": "Gumb za glasnoću otvara mješač aplikacija",
  "b10b3ed5": "Klik na gumb za glasnoću na Docku otvara kontrolni centar s proširenom glasnoćom aplikacija: svaki izlazni uređaj s vlastitom razinom, a ispod njega aplikacije koje reproduciraju na tom uređaju, svaka sa svojom ikonom i vlastitom razinom. Kotačić miša iznad gumba i dalje mijenja glasnoću sustava. Samo dok se koristi kontrolni centar rustyfilesa.",
- "125e8b42": "Profili"
+ "125e8b42": "Profili",
+ "47b03eea": "Automatsko skrivanje s pokretom",
+ "963199b9": "Kad je automatsko skrivanje uključeno, dock ne nestaje naglo: otočići klize ispod donjeg ruba zaslona i pritom blijede, a vraćaju se istim putem kad stigne pokazivač. Kad je isključeno, dock se skriva i pojavljuje u trenu."
 }
