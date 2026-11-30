@@ -2028,6 +2028,7 @@
  "b2599e37": "Vis tidligere mapper i kommandopaletten",
  "406f55f2": "Mens du skriver, vises de mapper, du har besøgt før, sammen med kommandoerne. Ctrl+P søger altid kun i tidligere mapper.",
  "0b29da65": "Skjul docken automatisk",
+ "4ce6c2e0": "Docken er skjult under skærmens nederste kant, viser sig, når markøren når den nederste kant, og forsvinder igen, når markøren forlader den. Når den er til, reserverer den ingen plads til vinduer.",
  "ef865654": "Ensfarvet baggrund",
  "7a4a3b5f": "Øerne tegnes på en ensfarvet, uigennemsigtig baggrund i stedet for glas, så ikonerne træder tydeligere frem over et uroligt baggrundsbillede eller vinduer.",
  "d40ed9c8": "Faner så brede som deres navne",
@@ -2324,12 +2325,10 @@
  "bc385a38": "Kopiér navn",
  "de1da14b": "Lukkeknap på faner",
  "cc8f72d8": "Når den er slået fra, lukkes en fane med den midterste museknap eller Ctrl+W.",
- "668300b4": "Formindsk",
  "d1a430c4": "Vis sproget, når det skifter",
  "b229d62f": "Når tastatursproget skifter (Win+Mellemrum, Alt+Shift eller på anden måde), vises det nye sprogs korte navn et øjeblik ved tekstmarkøren, eller ved musemarkøren, når tekstmarkøren ikke kan findes.",
  "371f6a77": "Systemlyde",
  "a6eabdbb": "Lydstyrkeknappen åbner appmixeren",
  "b10b3ed5": "Et klik på dockens lydstyrkeknap åbner kontrolcenteret med appenes lydstyrke foldet ud: hver uddataenhed med sit eget niveau og under den de apps, der afspiller på enheden, hver med sit ikon og sit eget niveau. Musehjulet over knappen ændrer stadig systemets lydstyrke. Kun mens rustyfiles' kontrolcenter bruges.",
- "125e8b42": "Profiler",
- "ed1eb628": "Fra: docken vises altid. Skjul: docken venter under skærmens nederste kant, kommer frem, når markøren når den nederste kant, og forsvinder igen, når markøren forlader den; den tager ingen plads fra vinduerne. Formindsk: docken bliver, hvor den er, skrumper til en fjerdedel af sin størrelse og bliver halvt gennemsigtig; den vokser tilbage til fuld størrelse, når markøren kommer tæt på; den tager heller ingen plads fra vinduerne."
+ "125e8b42": "Profiler"
 }
