@@ -7,6 +7,7 @@ name: Release
 # PRE-RELEASE: installed copies leave pre-releases out when they look for updates (unless their
 # beta switch is on, or they are a beta themselves), so nobody is moved to a beta by itself.
 on:
+  workflow_dispatch:
   push:
     tags: ["v*"]
 
