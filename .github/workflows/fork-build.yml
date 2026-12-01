@@ -1,0 +1,137 @@
+name: Fork build
+
+# Fork only. Once a day (or by hand, or when main is pushed): puts this fork's main (upstream's main plus our patches) back on
+# top of upstream's main, pushes it, and when main has changed since the last build, builds it as a beta release
+# (v<next patch after upstream's latest release>-fork.<run number>) with the updater pointed at this fork. A copy running a beta
+# takes the next betas by itself. A conflict that needs judgement stops the run and opens an issue here.
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      build:
+        description: "Build even when main has not changed since the last build"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+  issues: write
+
+concurrency:
+  group: fork-build
+
+env:
+  UPSTREAM: gelenmedya/rustyfiles
+
+jobs:
+  build:
+    if: github.repository != 'gelenmedya/rustyfiles'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      # (with it, the tag push itself starts release.yml)
+      HAS_PUSH_TOKEN: ${{ secrets.FORK_PUSH_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          # (a token with the workflow scope, if one is set, lets the push carry upstream's changes to .github/workflows)
+          token: ${{ secrets.FORK_PUSH_TOKEN || github.token }}
+
+      - name: Rebase on upstream's main
+        id: r
+        run: |
+          set -uo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "https://github.com/$UPSTREAM"
+          git fetch -q upstream main || exit 1
+          old=$(git rev-parse HEAD)
+          echo "old=$old" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "::notice::main already has upstream's main"
+            exit 0
+          fi
+          python3 .github/fork/rebase.py upstream/main > "$RUNNER_TEMP/rebase.log" 2>&1
+          rc=$?
+          cat "$RUNNER_TEMP/rebase.log"
+          if [ $rc -ne 0 ]; then
+            echo "conflict=true" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          python3 scripts/i18n_check.py > "$RUNNER_TEMP/i18n.log" 2>&1 || { cat "$RUNNER_TEMP/i18n.log"; echo "i18n=false" >> "$GITHUB_OUTPUT"; exit 1; }
+          if ! git push -q --force-with-lease="main:$old" origin HEAD:main 2> "$RUNNER_TEMP/push.log"; then
+            cat "$RUNNER_TEMP/push.log"
+            echo "push=false" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          echo "::notice::main rebased on upstream $(git rev-parse --short upstream/main)"
+
+      - name: Open an issue
+        if: failure() && steps.r.outcome == 'failure'
+        run: |
+          title="Fork build: main could not be put on upstream's main"
+          {
+            echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "Upstream main: $(git rev-parse --short upstream/main)"
+            echo
+            if [ "${{ steps.r.outputs.conflict }}" = true ]; then
+              echo "A conflict needs a hand (main is unchanged):"; echo; cat "$RUNNER_TEMP/rebase.log"
+            elif [ "${{ steps.r.outputs.i18n }}" = false ]; then
+              echo "The rebased texts do not pass scripts/i18n_check.py (main is unchanged):"; echo; echo '```'; tail -40 "$RUNNER_TEMP/i18n.log"; echo '```'
+            elif [ "${{ steps.r.outputs.push }}" = false ]; then
+              echo "The push of main was refused. When upstream changed a file in .github/workflows, the run's own token may not push it:"
+              echo "add a FORK_PUSH_TOKEN secret (a fine-grained token for this repository with Contents and Workflows: read and write)."
+              echo; echo '```'; cat "$RUNNER_TEMP/push.log"; echo '```'
+            else
+              echo "See the run."
+            fi
+          } > "$RUNNER_TEMP/issue.md"
+          n=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$n" ]; then
+            gh issue comment "$n" -R "$GITHUB_REPOSITORY" -F "$RUNNER_TEMP/issue.md"
+          else
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" -F "$RUNNER_TEMP/issue.md"
+          fi
+
+      - name: Has main changed since the last build
+        id: b
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse HEAD)
+          git fetch -q --tags origin
+          last=$(git tag -l 'v*-fork.*' --sort=-v:refname | head -1)
+          if [ -n "$last" ] && [ "${{ inputs.build }}" != true ] && git log -1 --format=%B "$last" | grep -q "from main $head"; then
+            echo "::notice::$last is already main at $head: nothing to build"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          rel=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)
+          IFS=. read -r ma mi pa <<< "${rel#v}"
+          echo "tag=v$ma.$mi.$((pa + 1))-fork.$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "build=true" >> "$GITHUB_OUTPUT"
+
+      - name: Tag the build
+        if: steps.b.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          tag="${{ steps.b.outputs.tag }}"
+          head=$(git rev-parse HEAD)
+          git checkout -q --detach
+          # (the app's own version decides whether it is a beta and so whether it takes the next pre-release)
+          sed -i "0,/^version = \".*\"$/s//version = \"${tag#v}\"/" Cargo.toml
+          grep -q "^version = \"${tag#v}\"$" Cargo.toml
+          sed -i "s#pub const REPO: &str = \"https://github.com/$UPSTREAM\";#pub const REPO: \&str = \"https://github.com/$GITHUB_REPOSITORY\";#" crates/rf-app/src/installer.rs
+          grep -q "github.com/$GITHUB_REPOSITORY\"" crates/rf-app/src/installer.rs
+          git commit -qam "fork: build $tag from main $head"
+          git tag "$tag"
+          git push -q origin "refs/tags/$tag"
+
+      - name: Run the release
+        if: steps.b.outputs.build == 'true' && env.HAS_PUSH_TOKEN != 'true'
+        run: gh workflow run release.yml -R "$GITHUB_REPOSITORY" --ref "${{ steps.b.outputs.tag }}"
