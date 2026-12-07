@@ -184,6 +184,8 @@ pub struct Keys {
     pub preview_near: bool,
     /// The clock the dock's motions are drawn on (`rf_win::dock::frame_clock`).
     pub frame_clock: bool,
+    /// The shadow under the icons: read when the islands are drawn.
+    pub icon_shadow: bool,
 }
 
 impl Keys {
@@ -224,6 +226,7 @@ impl Keys {
             preview_size: s.dock_preview_size,
             preview_near: s.dock_preview_near,
             frame_clock: s.dock_frame_clock,
+            icon_shadow: s.dock_icon_shadow,
         }
     }
 }
@@ -462,7 +465,7 @@ mod tests {
     }
 
     fn keys(reserve: bool, city: &str) -> Keys {
-        Keys { reserve, position: crate::settings::DockPosition::Bottom, city: city.into(), weather_location: false, look: [52, 50, 67, 62], magnify: crate::settings::DockMagnify::Full, animations: crate::settings::AnimPref::System, own_start: true, own_control_centre: true, volume_mixer: false, own_calendar: true, own_notifications: true, status: Default::default(), side_tall: false, tray_compact: false, tray_two_rows: false, show_desktop: false, clock_seconds: false, battery_level: false, labels: false, pins_left: false, hover_previews: true, app_menu: true, thin_when_maximized: true, start_recommended: true, start_grow: true, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, middle_shape: (false, false, String::new()), shell: [false; 5], corner_radius: 24, preview_size: 100, preview_near: false, frame_clock: false }
+        Keys { reserve, position: crate::settings::DockPosition::Bottom, city: city.into(), weather_location: false, look: [52, 50, 67, 62], magnify: crate::settings::DockMagnify::Full, animations: crate::settings::AnimPref::System, own_start: true, own_control_centre: true, volume_mixer: false, own_calendar: true, own_notifications: true, status: Default::default(), side_tall: false, tray_compact: false, tray_two_rows: false, show_desktop: false, clock_seconds: false, battery_level: false, labels: false, pins_left: false, hover_previews: true, app_menu: true, thin_when_maximized: true, start_recommended: true, start_grow: true, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, middle_shape: (false, false, String::new()), shell: [false; 5], corner_radius: 24, preview_size: 100, preview_near: false, frame_clock: false, icon_shadow: false }
     }
 
     #[test]

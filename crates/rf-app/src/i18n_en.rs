@@ -2852,4 +2852,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Dock'un hareketleri, pencerenin çizildiği an yerine ekranın yenilendiği ana göre hesaplanır: yüksek yenileme hızlı ekranlarda daha düzgün akar.", "The Dock's motions are timed by the moment the display refreshes instead of the moment a window is drawn: smoother on high refresh rate displays."),
     ("Önizlemeyi Dock'a yaklaştır", "Preview closer to the Dock"),
     ("Pencere önizlemeleri Dock'un hemen üstünde, büyüyen simgeye değmeden açılır. Kapalıyken diğer açılır pencereler kadar yukarıda durur.", "Window previews open just above the Dock, clear of the growing icon. When off, they stand as high as the other pop-ups."),
+    ("Açık camda simgelerin altında gölge", "Shadow under icons on light glass"),
+    ("Dock'un camı açık renge döndüğünde beyaz ve açık gri simgeler görünür kalır.", "White and light grey icons stay visible when the Dock's glass turns light."),
 ];
+

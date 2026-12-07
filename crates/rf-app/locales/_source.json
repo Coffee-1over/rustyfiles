@@ -17271,5 +17271,17 @@
   "key": "Pencere önizlemeleri Dock'un hemen üstünde, büyüyen simgeye değmeden açılır. Kapalıyken diğer açılır pencereler kadar yukarıda durur.",
   "tr": "Pencere önizlemeleri Dock'un hemen üstünde, büyüyen simgeye değmeden açılır. Kapalıyken diğer açılır pencereler kadar yukarıda durur.",
   "en": "Window previews open just above the Dock, clear of the growing icon. When off, they stand as high as the other pop-ups."
+ },
+ {
+  "id": "70a9cc48",
+  "key": "Açık camda simgelerin altında gölge",
+  "tr": "Açık camda simgelerin altında gölge",
+  "en": "Shadow under icons on light glass"
+ },
+ {
+  "id": "b3de6b13",
+  "key": "Dock'un camı açık renge döndüğünde beyaz ve açık gri simgeler görünür kalır.",
+  "tr": "Dock'un camı açık renge döndüğünde beyaz ve açık gri simgeler görünür kalır.",
+  "en": "White and light grey icons stay visible when the Dock's glass turns light."
  }
 ]
