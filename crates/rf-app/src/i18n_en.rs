@@ -3461,5 +3461,9 @@ pub const EN: &[(&str, &str)] = &[
     ("USB sürücüsünü zorla durdur / yeniden bağla", "Force-stop the USB drive / reconnect it"),
     ("Kısayol ilk çıkarılabilir USB sürücüsünü zorla durdurur; durdurulmuş bir sürücü varsa onu yeniden bağlar. Zorla durdurma yönetici yardımcısını ister", "The shortcut force-stops the first removable USB drive; if a drive is stopped it reconnects it instead. Force-stopping needs the administrator helper"),
     ("Kısayol seçin", "Choose a shortcut"),
+    ("Animasyonları ekranın karelerine göre zamanla", "Time animations by the display's frames"),
+    ("Dock'un hareketleri, pencerenin çizildiği an yerine ekranın yenilendiği ana göre hesaplanır: yüksek yenileme hızlı ekranlarda daha düzgün akar.", "The Dock's motions are timed by the moment the display refreshes instead of the moment a window is drawn: smoother on high refresh rate displays."),
+    ("Önizlemeyi Dock'a yaklaştır", "Preview closer to the Dock"),
+    ("Pencere önizlemeleri Dock'un hemen üstünde, büyüyen simgeye değmeden açılır. Kapalıyken diğer açılır pencereler kadar yukarıda durur.", "Window previews open just above the Dock, clear of the growing icon. When off, they stand as high as the other pop-ups."),
 ];
 
