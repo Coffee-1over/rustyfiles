@@ -254,7 +254,7 @@ pub fn pin_matches(pin: &PinnedApp, group: &str, tasks: &[Task]) -> bool {
         }
         if let Launch::Exe { args, .. } = &pin.launch
             && !args.trim().is_empty()
-            && !tasks.iter().any(|t| t.relaunch.as_ref().is_some_and(|r| r.args.trim() == args.trim()))
+            && !tasks.iter().any(|t| t.relaunch.as_ref().is_some_and(|r| same_start_args(&r.args, args)))
         {
             return false;
         }
@@ -269,6 +269,16 @@ pub fn pin_matches(pin: &PinnedApp, group: &str, tasks: &[Task]) -> bool {
         return tasks.iter().any(|t| t.exe.as_deref().is_some_and(same) || t.relaunch.as_ref().is_some_and(|r| same(&r.program)));
     }
     false
+}
+
+/// Whether two argument strings start the same thing. Two that name a browser profile are compared by the profile, not by the text:
+/// Chrome's window says `--profile-directory=Default` where a shortcut or a pin says `--profile-directory="Default"`.
+pub fn same_start_args(a: &str, b: &str) -> bool {
+    use super::browser_profiles::profile_in_args;
+    match (profile_in_args(a), profile_in_args(b)) {
+        (Some(x), Some(y)) => x.eq_ignore_ascii_case(&y),
+        _ => a.trim() == b.trim(),
+    }
 }
 
 /// Whether a running group's windows give themselves an identity of their own: an id with an icon to be started again with
@@ -921,6 +931,21 @@ mod tests {
         let a = apps(&items);
         assert_eq!((a[0].pinned, a[0].windows.clone()), (true, vec![2]));
         assert_eq!((a[1].pinned, a[1].windows.clone()), (false, vec![1]));
+    }
+
+    #[test]
+    fn a_quoted_profile_pin_takes_the_window_that_names_the_profile_without_quotes() {
+        let old = |dir: &str| PinnedApp {
+            launch: Launch::Exe { path: PathBuf::from(r"C:\a\chrome.exe"), args: format!(r#"--profile-directory="{dir}""#) },
+            ..pin(dir, Some(r"C:\a\chrome.exe"), None)
+        };
+        let mut window = profile(1, 1);
+        window.app_id = Some("Chrome".into());
+        window.relaunch.as_mut().unwrap().args = "--profile-directory=Default".into();
+        let items = merge(&[old("Profile 16"), old("Default")], vec![group(vec![window])], 0);
+        let a = apps(&items);
+        assert!(a[0].windows.is_empty(), "the other profile's pin stays idle");
+        assert_eq!(a[1].windows, vec![1]);
     }
 
     #[test]

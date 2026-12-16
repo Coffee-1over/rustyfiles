@@ -18,7 +18,7 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
-use super::model::{DockApp, IconSource, Launch, PinnedApp, has_own_identity, looks_packaged};
+use super::model::{DockApp, IconSource, Launch, PinnedApp, has_own_identity, looks_packaged, same_start_args};
 
 /// The file's name in the config folder.
 pub const FILE: &str = "dock-pins.json";
@@ -197,7 +197,7 @@ impl PinFile {
         let other_id = |p: &OwnPin| {
             !app.pinned
                 && has_own_identity(app)
-                && (p.aumid.as_deref().is_some_and(|a| a != key) || matches!(&p.launch, LaunchRec::Exe { args, .. } if !args.trim().is_empty() && args.trim() != theirs_args))
+                && (p.aumid.as_deref().is_some_and(|a| a != key) || matches!(&p.launch, LaunchRec::Exe { args, .. } if !args.trim().is_empty() && !same_start_args(args, &theirs_args)))
         };
         let same_but_id = |f: &dyn Fn(&OwnPin) -> bool| self.pins.iter().position(|p| !other_id(p) && f(p));
         same(&|p| p.aumid.as_deref() == Some(key.as_str()))
