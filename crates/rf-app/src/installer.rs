@@ -13,7 +13,7 @@ use velopack::sources::UpdateSource;
 use velopack::{VelopackAsset, VelopackAssetFeed};
 use velopack::{UpdateCheck, UpdateInfo, UpdateManager, VelopackApp};
 
-pub const REPO: &str = "https://github.com/gelenmedya/rustyfiles";
+pub const REPO: &str = "https://github.com/Coffee-1over/rustyfiles";
 /// Where the nightly builds are published. A repository of their own: an installed copy reads only the ten newest releases of
 /// [`REPO`], so a build a day there would push the stable release out of that list (and be announced everywhere a release is).
 const NIGHTLY_REPO: &str = "https://github.com/gelenmedya/rustyfiles-nightly";
