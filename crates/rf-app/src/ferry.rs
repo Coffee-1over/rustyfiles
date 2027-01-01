@@ -39,7 +39,7 @@ enum Ev {
     Progress(u64, u64, u64),
     Finished(u64, TransferResult),
     Code(String, String),
-    Paired(String),
+    Paired(String, bool),
     Visibility(Visibility),
     Status(NetStatus),
     /// A click on one of our toasts: its argument (`ferry:yes:<key>`, `ferry:no:<key>`, `ferry:show:<key>`, `ferry:open:<path>`).
@@ -68,8 +68,8 @@ impl NearbyListener for Listener {
     fn pairing_code(&self, peer: String, code: String) {
         let _ = self.0.unbounded_send(Ev::Code(peer, code));
     }
-    fn paired(&self, peer: String, _ok: bool) {
-        let _ = self.0.unbounded_send(Ev::Paired(peer));
+    fn paired(&self, peer: String, ok: bool) {
+        let _ = self.0.unbounded_send(Ev::Paired(peer, ok));
     }
     fn speed_measured(&self, peer: String, result: SpeedResult) {
         let _ = self.0.unbounded_send(Ev::Speed(peer, result));
@@ -125,6 +125,8 @@ pub struct Ferry {
     questions: Vec<Question>,
     /// The questions asked in a toast (by key); the others are asked in the window.
     in_toast: std::collections::HashSet<String>,
+    /// The devices this PC's user said no to pairing with: that pairing's end is not a failure to tell them about.
+    declined: std::collections::HashSet<String>,
     window: Option<WindowHandle<QuestionView>>,
     events: Option<mpsc::UnboundedSender<Ev>>,
     /// Settings > Ferry is on screen: see [`page_seen`].
@@ -231,6 +233,7 @@ fn stop(cx: &mut App) {
     f.peers.clear();
     f.problem = None;
     f.questions.clear();
+    f.declined.clear();
     for key in f.in_toast.drain() {
         rf_win::toast_post::remove(crate::installer::APP_ID, &key);
     }
@@ -306,11 +309,15 @@ fn on_event(ev: Ev, cx: &mut App) {
             cx.refresh_windows();
         }
         Ev::Code(peer, code) => {
+            cx.global_mut::<Ferry>().declined.remove(&peer);
             let f = cx.global::<Ferry>();
             let name = f.peers.iter().find(|p| p.id == peer).map(|p| p.name.clone()).unwrap_or_else(|| peer.clone());
             ask(Question::Pair { peer, name, code }, cx);
         }
-        Ev::Paired(peer) => {
+        Ev::Paired(peer, ok) => {
+            if failure_to_tell(&mut cx.global_mut::<Ferry>().declined, &peer, ok) {
+                pairing_failed(&peer, cx);
+            }
             forget_question(&Question::Pair { peer, name: String::new(), code: String::new() }.key(), cx);
             // A pairing is over: no pairing question stays, whatever device it named (issue 394: the panel stayed on the screen
             // after a pairing that worked). Two pairings at once are not a thing a user does.
@@ -340,6 +347,20 @@ fn on_event(ev: Ev, cx: &mut App) {
             cx.refresh_windows();
         }
     }
+}
+
+/// Whether a pairing that ended is worth a word: it failed, and not because this PC's user said no.
+fn failure_to_tell(declined: &mut std::collections::HashSet<String>, peer: &str, ok: bool) -> bool {
+    let said_no = declined.remove(peer);
+    !ok && !said_no
+}
+
+/// A Status Center card for a pairing that failed (issue 5367: the question just went away, or never came, and nothing said why).
+fn pairing_failed(peer: &str, cx: &mut App) {
+    let f = cx.global::<Ferry>();
+    let name = f.peers.iter().find(|p| p.id == peer).map(|p| p.name.clone()).unwrap_or_else(|| peer.to_string());
+    let why = t!("Cihazlar eşleştirilemedi. Diğer cihazı kontrol edip yeniden deneyin.");
+    crate::status_center::start(cx, format!("{}: {name}", t!("Ferry ile eşleştirme")), move |_| Err(anyhow::anyhow!("{why}")));
 }
 
 /// A Status Center card for a transfer: its progress, its end, and its cancel button stopping the transfer.
@@ -442,7 +463,12 @@ fn answer(q: &Question, yes: bool, cx: &mut App) {
             track(cx, o.transfer, format!("{}: {}", t!("Ferry ile alınıyor"), o.from_name), Some(dest));
         }
         Question::Offer(o) => n.reject(o.id),
-        Question::Pair { peer, .. } => n.confirm_pairing(peer.clone(), yes),
+        Question::Pair { peer, .. } => {
+            if !yes {
+                cx.global_mut::<Ferry>().declined.insert(peer.clone());
+            }
+            n.confirm_pairing(peer.clone(), yes);
+        }
     }
 }
 
@@ -736,8 +762,7 @@ impl Render for QuestionView {
                     .children((waiting > 0).then(|| div().ml_auto().text_xs().text_color(p.text_secondary).child(format!("+{waiting}"))))
                     // (it can always be closed: as its "no", issue 394)
                     .child(
-                        div()
-                            .id("ferry-close")
+                        rf_ui::a11y::button(div().id("ferry-close"), t!("Kapat"))
                             .when(waiting == 0, |d| d.ml_auto())
                             .size(px(24.))
                             .flex()
@@ -794,8 +819,7 @@ impl Render for QuestionView {
 }
 
 fn primary(id: &'static str, p: &Palette, label: &str, run: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
-    div()
-        .id(id)
+    rf_ui::a11y::button(div().id(id), label.to_string())
         .h(px(32.))
         .px_4()
         .flex()
@@ -856,7 +880,8 @@ pub(crate) fn send(peer: &Peer, paths: Vec<PathBuf>, cx: &mut App) {
 
 /// Settings > Ferry.
 pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
-    use crate::settings_view::{button, card, dropdown, section, switch};
+    use crate::settings_spec::note_line;
+    use crate::settings_view::{button, card, card_body, dropdown, needs_on, section, shell, switch};
     let on = s.ferry_enabled;
     let mut v = vec![card(
         p,
@@ -865,19 +890,27 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Aynı ağdaki rustyfiles'lar birbirini bulur; dosyalar şifreli olarak doğrudan cihazdan cihaza gider, sunucu ya da hesap yok. Açınca Windows Güvenlik Duvarı rustyfiles'ın ağı kullanmasına izin vermenizi isteyebilir: özel ağlar için izin verin.")),
         switch("ferry-on", p, on, move |_, cx| settings::update(cx, |s| s.ferry_enabled = !on)),
     )];
-    if !on {
-        return v;
-    }
-    let (nearby, peers, problem) = cx.try_global::<Ferry>().map(|f| (f.nearby.clone(), f.peers.clone(), f.problem.clone())).unwrap_or_default();
+    // Ferry's settings are there with Ferry off too, dimmed, each with a Turn on (settings redesign 1.10, F9): the page used to end
+    // at its switch, so a person could not see what Ferry would do before turning it on, and the search found none of it. The
+    // devices it finds are no setting: they are listed while it runs.
+    let n = std::cell::Cell::new(0usize);
+    let need = |row: AnyElement| -> AnyElement {
+        n.set(n.get() + 1);
+        needs_on(p, ("ferry-needs", n.get()), on, t!("Ferry'yi kullan"), row, |_, cx| settings::update(cx, |s| s.ferry_enabled = true))
+    };
+    let (nearby, peers, problem) = if on { cx.try_global::<Ferry>().map(|f| (f.nearby.clone(), f.peers.clone(), f.problem.clone())).unwrap_or_default() } else { Default::default() };
     if let Some(problem) = problem {
         v.push(card(p, L::TriangleAlert, t!("Yakındaki cihazlar aranamıyor"), Some(problem.as_str()), div().into_any_element()));
     }
-    v.push(card(
+    // While Ferry runs, this page on screen shows the PC to everyone (`page_seen`), so the list reads Everyone though nobody picked
+    // it: the line says why, and that leaving the page puts the earlier choice back (design 1.10; it was silent).
+    let seen_by_all = nearby.is_some();
+    v.push(need(shell(p).child(card_body(
         p,
         L::Eye,
-        t!("Bu bilgisayarı kimler görebilir"),
-        Some(t!("Herkes seçeneği 10 dakika sürer, sonra yalnız güvenilir cihazlara döner. Eşleşmemiş bir cihazdan dosya almak ya da onunla eşleşmek için Herkes seçili olmalı.")),
-        dropdown(
+        t!("Bu bilgisayarı kimler görebilir").into(),
+        Some(t!("Herkes seçeneği 10 dakika sürer, sonra yalnız güvenilir cihazlara döner. Eşleşmemiş bir cihazdan dosya almak ya da onunla eşleşmek için Herkes seçili olmalı.").into()),
+        Some(dropdown(
             "ferry-vis",
             p,
             s.ferry_visibility,
@@ -890,10 +923,12 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 s.ferry_visibility = v;
                 CHOSEN.store(true, Ordering::Relaxed);
             },
-        ),
-    ));
+        )),
+    ))
+    .when(seen_by_all, |d| d.child(note_line(p, t!("Bu sayfa açıkken bu bilgisayarı herkes görür; sayfadan çıkınca önceki seçim geri gelir. Listeden yaptığınız seçim kalır."), false)))
+    .into_any_element()));
     let name = name_of(s);
-    v.push(card(
+    v.push(need(card(
         p,
         L::Pencil,
         t!("Cihaz adı"),
@@ -914,10 +949,10 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 cx,
             );
         }),
-    ));
+    )));
     let inbox = inbox_of(s).to_string_lossy().into_owned();
     let custom = !s.ferry_inbox.trim().is_empty();
-    v.push(card(
+    v.push(need(card(
         p,
         L::FolderDown,
         t!("Gelen dosyalar"),
@@ -939,19 +974,19 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 .detach();
             }))
             .into_any_element(),
-    ));
+    )));
     let auto = s.ferry_auto_accept_trusted;
-    v.push(card(
+    v.push(need(card(
         p,
         L::ShieldCheck,
         t!("Güvenilir cihazlardan sormadan al"),
         Some(t!("Eşleştirdiğiniz cihazların gönderdikleri doğrudan Gelen dosyalar klasörüne iner; diğer cihazlar her seferinde sorulur.")),
         switch("ferry-auto", p, auto, move |_, cx| settings::update(cx, |s| s.ferry_auto_accept_trusted = !auto)),
-    ));
+    )));
 
     v.push(section(p, t!("Yakındaki cihazlar")));
     let everyone = s.ferry_visibility == FerryVisibility::Everyone;
-    v.push(card(
+    v.push(need(card(
         p,
         L::RefreshCw,
         t!("Cihazları yeniden ara"),
@@ -965,8 +1000,8 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 }
             }))
             .into_any_element(),
-    ));
-    if peers.is_empty() {
+    )));
+    if on && peers.is_empty() {
         v.push(card(
             p,
             L::Wifi,
@@ -1159,15 +1194,19 @@ fn watch_link(cx: &mut App) {
 
 fn pair(peer_id: String, cx: &mut App) {
     let Some(n) = cx.global::<Ferry>().nearby.clone() else { return };
-    if let Err(e) = n.pair(peer_id) {
+    // a new try: its failure is told even after an earlier no
+    cx.global_mut::<Ferry>().declined.remove(&peer_id);
+    if let Err(e) = n.pair(peer_id.clone()) {
+        // the device went away before the click: no pairing starts, so none would end and say so
         log::warn!("ferry: cannot pair: {e}");
+        pairing_failed(&peer_id, cx);
     }
 }
 
 #[cfg(test)]
 mod tests {
     // (not `super::*`: gpui's own `test` attribute would come in with it)
-    use super::{Question, failure_text, texts};
+    use super::{Question, failure_text, failure_to_tell, texts};
     use rf_nearby::Offer;
 
     fn offer(trusted: bool, names: &[&str]) -> Offer {
@@ -1201,6 +1240,15 @@ mod tests {
         let (_, _, code, _, _) = texts(&q);
         assert_eq!(code.as_deref(), Some("012 345"));
         assert_eq!(q.key(), "pair-p");
+    }
+
+    #[test]
+    fn only_a_pairing_this_pc_did_not_refuse_is_said_to_have_failed() {
+        let mut declined = std::collections::HashSet::from(["mac".to_string()]);
+        assert!(!failure_to_tell(&mut declined, "mac", false), "this PC said no");
+        assert!(failure_to_tell(&mut declined, "mac", false), "the no counted once");
+        assert!(failure_to_tell(&mut declined, "phone", false));
+        assert!(!failure_to_tell(&mut declined, "phone", true), "a pairing that worked");
     }
 
     #[test]

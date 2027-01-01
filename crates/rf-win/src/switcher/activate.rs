@@ -17,7 +17,7 @@
 //!    "the foreground window" without anything to be seen (the shell cloaks a suspended Store app and the leftover frame of a
 //!    closed one); the call is given a moment (UNCLOAK_WAIT_MS) to uncloak it, as it does a restored suspended app, and if the
 //!    window stays cloaked it is not in front, whatever `GetForegroundWindow` says;
-//! 4. once more through the thread-input route (`AttachThreadInput` to the window in front, `BringWindowToTop`, then
+//! 4. once more through the thread-input route (`AttachThreadInput` to the window in front, the window raised to the top, then
 //!    `SetForegroundWindow`), which succeeds in cases the plain call does not;
 //! 5. still not in front: flash its taskbar button (the program refuses to come forward; the user is told, nothing is forced).
 //!
@@ -62,10 +62,24 @@ const RESTORE_POLL_MS: u64 = 10;
 /// How long a window that is in front but cloaked is waited for to uncloak (a restored suspended app does, a moment later).
 const UNCLOAK_WAIT_MS: u64 = 150;
 
+/// How long Windows is waited for while it names no window in front.
+const FRONT_WAIT_MS: u64 = 150;
+
 /// Whether the window is in front and can be seen.
+///
+/// WHY it waits while no window is in front: the foreground goes to another program's thread at once, but that thread makes its window
+/// the active one itself, a moment later, and until then `GetForegroundWindow` answers none. Taken for a refusal, the switcher flashed
+/// a window that was on its way and closed itself in the middle of the switch, where Windows may hand the foreground to the window
+/// that had it before (issue 7691; a log showed the window in front 4 ms after the choice and "would not come forward" 4 ms later).
 fn in_front(ops: &mut dyn ActivateOps, hwnd: isize) -> bool {
     let want = ops.root_of(hwnd);
-    let front = ops.foreground_root();
+    let mut front = ops.foreground_root();
+    let mut waited = 0;
+    while front == 0 && waited < FRONT_WAIT_MS {
+        ops.sleep_ms(RESTORE_POLL_MS);
+        waited += RESTORE_POLL_MS;
+        front = ops.foreground_root();
+    }
     if front == 0 || (front != hwnd && front != want) {
         return false;
     }
@@ -114,6 +128,22 @@ fn h(hwnd: isize) -> windows::Win32::Foundation::HWND {
     windows::Win32::Foundation::HWND(hwnd as *mut _)
 }
 
+/// `BringWindowToTop` without waiting for the window's program. The plain call returns only once the window's thread has answered, so
+/// a program that hangs held its caller for as long as it hung: the Alt+Tab panel, which goes after this call, stayed on the
+/// screen (issue 5515).
+fn raise(target: windows::Win32::Foundation::HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{HWND_TOP, SWP_ASYNCWINDOWPOS, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos};
+    let _ = unsafe { SetWindowPos(target, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS) };
+}
+
+/// Whether `raise_attached` may attach to the foreground window's thread: never to itself, and
+/// never to another thread of our own process while an OLE drag is running (attaching resets
+/// `GetKeyboardState` on the shared input queue, which makes `SHDoDragDrop` see the mouse button
+/// as released and cancel the drag).
+fn should_attach_for_raise(theirs: u32, mine: u32, their_pid: u32, my_pid: u32, our_drag: bool) -> bool {
+    theirs != 0 && theirs != mine && !(our_drag && their_pid == my_pid)
+}
+
 impl ActivateOps for Win32Ops {
     fn exists(&mut self, hwnd: isize) -> bool {
         crate::window::exists(hwnd)
@@ -124,7 +154,11 @@ impl ActivateOps for Win32Ops {
     }
 
     fn restore(&mut self, hwnd: isize) -> bool {
-        crate::dock::launch::restore_target_async(h(hwnd)).2
+        let taken = crate::dock::launch::restore_target_async(h(hwnd)).2;
+        if taken {
+            crate::dock::launch::see_it_on_top(hwnd);
+        }
+        taken
     }
 
     fn switch_to(&mut self, hwnd: isize) {
@@ -135,7 +169,10 @@ impl ActivateOps for Win32Ops {
     fn is_cloaked(&mut self, hwnd: isize) -> bool {
         use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
         let mut v: u32 = 0;
-        unsafe { DwmGetWindowAttribute(h(hwnd), DWMWA_CLOAKED, &mut v as *mut u32 as *mut _, 4) }.is_ok() && v != 0
+        unsafe { DwmGetWindowAttribute(h(hwnd), DWMWA_CLOAKED, &mut v as *mut u32 as *mut _, 4) }.is_ok()
+            // A main window of ours that opens with HyperGlass is cloaked by itself until its glass has drawn, and it is this very
+            // thread that uncloaks it: waiting for that here held the window back for the whole UNCLOAK_WAIT_MS (measured: 170 ms).
+            && crate::glass::is_hidden_by_cloak(hwnd, v)
     }
 
     fn sleep_ms(&mut self, ms: u64) {
@@ -144,12 +181,12 @@ impl ActivateOps for Win32Ops {
 
     fn set_foreground(&mut self, hwnd: isize) -> bool {
         let target = crate::dock::launch::focus_target(h(hwnd));
-        use windows::Win32::UI::WindowsAndMessaging::{BringWindowToTop, SetForegroundWindow};
+        use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
         unsafe {
             let ok = SetForegroundWindow(target).as_bool();
             if ok {
                 // Windows can give a restored window the foreground and leave it under the other windows (issue 3446)
-                let _ = BringWindowToTop(target);
+                raise(target);
             }
             ok
         }
@@ -166,15 +203,18 @@ impl ActivateOps for Win32Ops {
     }
 
     fn raise_attached(&mut self, hwnd: isize) {
-        use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-        use windows::Win32::UI::WindowsAndMessaging::{BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow};
+        use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId};
+        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow};
         unsafe {
             let front = GetForegroundWindow();
-            let theirs = GetWindowThreadProcessId(front, None);
+            let mut their_pid = 0u32;
+            let theirs = GetWindowThreadProcessId(front, Some(&mut their_pid));
             let mine = GetCurrentThreadId();
-            let attached = theirs != 0 && theirs != mine && AttachThreadInput(mine, theirs, true).as_bool();
+            let my_pid = GetCurrentProcessId();
+            let attached = should_attach_for_raise(theirs, mine, their_pid, my_pid, crate::dnd::our_drag_running())
+                && AttachThreadInput(mine, theirs, true).as_bool();
             let target = crate::dock::launch::focus_target(h(hwnd));
-            let _ = BringWindowToTop(target);
+            raise(target);
             let _ = SetForegroundWindow(target);
             if attached {
                 let _ = AttachThreadInput(mine, theirs, false);
@@ -214,6 +254,8 @@ mod tests {
         restore_refused: bool,
         front: isize,
         root: isize,
+        /// Looks at the front that find no window there, after the foreground was asked for.
+        none_in_front: usize,
     }
 
     impl ActivateOps for Fake {
@@ -255,6 +297,10 @@ mod tests {
         }
         fn foreground_root(&mut self) -> isize {
             self.calls.push("foreground".into());
+            if self.none_in_front > 0 {
+                self.none_in_front -= 1;
+                return 0;
+            }
             self.front
         }
         fn root_of(&mut self, hwnd: isize) -> isize {
@@ -296,6 +342,19 @@ mod tests {
         let mut f = Fake { exists: true, plain_works: true, front: 99, ..Default::default() };
         assert_eq!(activate(&mut f, 7), Outcome::Done);
         assert_eq!(calls(&f), vec!["exists 7", "minimized? false", "set_foreground 7", "root_of 7", "foreground", "cloaked? false"]);
+    }
+
+    /// Issue 7691: the foreground is on its way while Windows names no window in front; that is no refusal.
+    #[test]
+    fn a_window_on_its_way_to_the_front_is_waited_for() {
+        let mut f = Fake { exists: true, plain_works: true, front: 99, none_in_front: 3, ..Default::default() };
+        assert_eq!(activate(&mut f, 7), Outcome::Done);
+        assert_eq!(f.calls.iter().filter(|c| c.starts_with("sleep")).count(), 3);
+        assert!(!f.calls.iter().any(|c| c.starts_with("raise_attached") || c.starts_with("flash")));
+        // (a program that never takes it is not waited for without an end)
+        let mut g = Fake { exists: true, front: 99, none_in_front: usize::MAX, ..Default::default() };
+        assert_eq!(activate(&mut g, 7), Outcome::Flashed);
+        assert_eq!(g.calls.iter().filter(|c| c.starts_with("sleep")).count(), 2 * (FRONT_WAIT_MS / RESTORE_POLL_MS) as usize);
     }
 
     #[test]
@@ -395,6 +454,36 @@ mod tests {
     fn nothing_in_front_is_not_success() {
         let mut f = Fake { exists: true, plain_works: false, attached_works: false, front: 0, ..Default::default() };
         assert_eq!(activate(&mut f, 7), Outcome::Flashed);
+    }
+
+    /// Issue 5515: a window whose program does not answer is not waited for (a hidden window of our own, on a thread that sleeps).
+    #[test]
+    fn raising_a_window_does_not_wait_for_a_program_that_hangs() {
+        use std::time::{Duration, Instant};
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP};
+        let (made, window) = std::sync::mpsc::channel();
+        let (wake, woken) = std::sync::mpsc::channel::<()>();
+        let program = std::thread::spawn(move || unsafe {
+            let w = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, windows::core::w!("STATIC"), windows::core::w!("rustyfiles test"), WS_POPUP, 0, 0, 1, 1, None, None, None, None).unwrap();
+            made.send(w.0 as isize).unwrap();
+            let _ = woken.recv_timeout(Duration::from_secs(10));
+            let _ = DestroyWindow(w);
+        });
+        let w = window.recv().unwrap();
+        let started = Instant::now();
+        raise(h(w));
+        assert!(started.elapsed() < Duration::from_secs(5), "it waited for the program: {:?}", started.elapsed());
+        wake.send(()).unwrap();
+        program.join().unwrap();
+    }
+
+    #[test]
+    fn raise_attached_does_not_attach_to_our_own_process_while_a_drag_is_running() {
+        assert!(should_attach_for_raise(2, 1, 100, 100, false), "same process without a drag may attach");
+        assert!(!should_attach_for_raise(2, 1, 100, 100, true), "attaching to our own process during a drag resets key state");
+        assert!(should_attach_for_raise(2, 1, 200, 100, true), "another process's thread does not share our drag queue");
+        assert!(!should_attach_for_raise(1, 1, 200, 100, false), "never attach to self");
+        assert!(!should_attach_for_raise(0, 1, 200, 100, false), "never attach to an unknown thread");
     }
 
     #[test]

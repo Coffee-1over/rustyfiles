@@ -131,7 +131,8 @@ fn field(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString
     let key: SharedString = id.into();
     let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
     let seen = bounds.clone();
-    let base = h_flex().id(ElementId::Name(key.clone())).relative().h(px(height)).gap_2().items_center().text_sm().cursor_pointer()
+    let label: SharedString = label.into();
+    let base = rf_ui::a11y::combobox(h_flex().id(ElementId::Name(key.clone())), label.clone(), false).relative().h(px(height)).gap_2().items_center().text_sm().cursor_pointer()
         // Tab reaches the field, Enter / Space opens it
         .tab_index(0);
     let base = if fill { base.w_full().min_w_0() } else { base.min_w(px(MIN_W)).max_w(px(MAX_W)) };
@@ -147,7 +148,7 @@ fn field(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString
     };
     let key_seen = key.clone();
     field
-        .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(label.into()))
+        .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(label))
         .child(Icon::new(chevron).size(icon::SM).text_color(p.text_secondary))
         .child(
             canvas(
@@ -334,6 +335,9 @@ fn open(key: SharedString, field: Bounds<Pixels>, choices: Vec<Choice>, window: 
         ..Default::default()
     };
     let key_open = key.clone();
+    // The app window keeps its active look while the popup has the keyboard. Before the popup opens: it takes the foreground while it
+    // opens, and Windows tells the app window then; told too late, its Mica or Acrylic went flat under an open list (issue 6183).
+    gpui_platform_windows::KEEP_ACTIVE_LOOK.store(true, std::sync::atomic::Ordering::Relaxed);
     let opened = cx.open_window_sync(opts, move |w, cx| {
         let hwnd = theme::style_popup(w, cx, dark, liquid);
         crate::glass::keep_out_of_capture(hwnd);
@@ -341,8 +345,6 @@ fn open(key: SharedString, field: Bounds<Pixels>, choices: Vec<Choice>, window: 
     });
     match opened {
         Ok(h) => {
-            // the app window keeps its active look while the popup has the keyboard
-            gpui_platform_windows::KEEP_ACTIVE_LOOK.store(true, std::sync::atomic::Ordering::Relaxed);
             cx.default_global::<Host>().open = Some(OpenPopup {
                 window: h.into(),
                 owner: main,
@@ -353,7 +355,10 @@ fn open(key: SharedString, field: Bounds<Pixels>, choices: Vec<Choice>, window: 
                 restore: None,
             });
         }
-        Err(e) => log::warn!("select popup: {e:#}"),
+        Err(e) => {
+            gpui_platform_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
+            log::warn!("select popup: {e:#}");
+        }
     }
 }
 
@@ -416,7 +421,7 @@ fn close_open(cx: &mut App) {
         return;
     }
     let w = p.window;
-    gpui_platform_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
+    crate::fluent_menu::end_active_look(p.owner, cx);
     cx.defer(move |cx| {
         let _ = w.update(cx, |_, window, _| window.remove_window());
     });
@@ -644,8 +649,7 @@ impl Render for SelectView {
         for (pos, &ix) in self.shown.iter().enumerate() {
             let c = &self.choices[ix];
             let disabled = c.disabled;
-            let row = h_flex()
-                .id(("opt", ix))
+            let row = rf_ui::a11y::option(h_flex().id(("opt", ix)), c.label.clone(), c.selected)
                 .flex_shrink_0()
                 .h(px(m.row_h))
                 .gap_2()
@@ -707,6 +711,7 @@ impl Render for SelectView {
         }
         v_flex()
             .size_full()
+            .children(rf_ui::wheel_pan::in_window(window, cx))
             .px(px(m.pad_x))
             .py(px(m.pad_y))
             .bg(p.popup_fill(self.surface, self.glass.as_ref()))

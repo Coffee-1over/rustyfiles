@@ -316,6 +316,10 @@ fn read(listener: Option<&UserNotificationListener>) -> Option<Snapshot> {
     if !access.may_read() {
         return Some(Snapshot::empty(access));
     }
+    if let Some(toasts) = super::store::read() {
+        return Some(Snapshot { access, toasts, remove_refused: false });
+    }
+    log::debug!("notifications: Windows' database could not be read; asking Windows for the list");
     let list = l.GetNotificationsAsync(NotificationKinds::Toast).ok().and_then(|op| op.join().ok())?;
     let n = list.Size().unwrap_or(0);
     let items: Vec<UserNotification> = (0..n).filter_map(|i| list.GetAt(i).ok()).collect();
@@ -432,9 +436,28 @@ pub fn count_now() -> Option<(Access, usize)> {
     if !access.may_read() {
         return Some((access, 0));
     }
+    if let Some(count) = super::store::count() {
+        return Some((access, count));
+    }
     let list = l.GetNotificationsAsync(NotificationKinds::Toast).ok()?.join().ok()?;
     let n = list.Size().ok()?;
     // The panel leaves out an item it cannot read, cannot get a number for, or that has no visible text.
     // The badge counts those same items and no others so the two cannot disagree (issues 4843, 5189).
     Some((access, readable_count((0..n).map(|i| list.GetAt(i).ok().filter(has_visible_text).and_then(|item| item.Id().ok())))))
+}
+
+/// Removes a single notification from Windows' list on the calling worker thread (starting COM as MTA).
+/// Used after a clicked notification's activation has run so its payload can still be read first (issues 6479, 6481).
+pub fn remove_one(id: u32) {
+    if fake_from_env().is_some() {
+        return;
+    }
+    init_mta();
+    let Ok(l) = UserNotificationListener::Current() else { return };
+    if let Err(e) = l.RemoveNotification(id) {
+        let code = e.code().0;
+        if code != HR_NOT_FOUND {
+            log::warn!("notifications: RemoveNotification({id}) failed: {code:#010x}");
+        }
+    }
 }

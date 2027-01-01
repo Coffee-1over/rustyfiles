@@ -51,6 +51,9 @@ pub struct Request {
     /// to the folder last picked in for this app, as Windows' own dialog does with its memory (HANO on Discord, 2026-12-05).
     #[serde(default)]
     pub folder_from_app: Option<bool>,
+    /// The app asked that its files stay out of the recent items (FOS_DONTADDTORECENT). (A DLL older than this field does not send it.)
+    #[serde(default)]
+    pub not_recent: bool,
 }
 
 /// Whether an app that showed an Open dialog also takes a folder from it, from what its OK button says for each kind of selection.
@@ -89,6 +92,22 @@ pub fn windows_apps_path() -> Option<std::path::PathBuf> {
 }
 
 pub const WINDOWS_APPS_FILE: &str = "dialog-windows-apps.txt";
+
+/// Programs that get Windows' own dialog object untouched, from the factory's side (issue 3325): beside PickerHost.exe, which drives
+/// the dialog through a private interface, these are apps whose picker failed with the wrapper in between and kept Windows' dialog
+/// until why is found (SolidWorks, Terminal, Dia, REAPER, Firefox). QQ never asks the dialog for its result: it takes the files from
+/// Windows' own controls in it, so a file chosen in our window was never sent (issue 8109). SQL Server
+/// Management Studio saved no file after our window, only an error about a cast (issue 8168). The names are the exe names the factory compares, as they were
+/// written beside each report; the comparison ignores case. Built in is only the default: a line "!name" in the file below, written by
+/// rustyfiles for a program the user switched off, gives that program the rustyfiles picker back.
+pub const BUILT_IN_WINDOWS_APPS: [&str; 8] = ["PickerHost.exe", "SLDWORKS.exe", "WindowsTerminal.exe", "dia.exe", "reaper.exe", "firefox.exe", "QQ.exe", "Ssms.exe"];
+
+/// Whether `exe` keeps Windows' dialog: a built-in program that the file does not switch off, or one the file lists. With no file
+/// (`text` empty) the built-in ones do. Pure.
+pub fn keeps_windows_dialog(text: &str, exe: &str) -> bool {
+    let exe = exe.trim();
+    (BUILT_IN_WINDOWS_APPS.iter().any(|a| a.eq_ignore_ascii_case(exe)) && !windows_app_listed(text, &format!("!{exe}"))) || windows_app_listed(text, exe)
+}
 
 /// Whether the list file's text names `exe` (any case; blank lines and lines starting with '#' are not names). Pure.
 pub fn windows_app_listed(text: &str, exe: &str) -> bool {
@@ -217,6 +236,18 @@ mod tests {
         assert!(!super::windows_app_listed(&text, "notepad.exe"));
         assert!(!super::windows_app_listed(&text, ""), "an app that did not say its name is never listed");
         assert!(!super::windows_app_listed("# myapp.exe\n", "myapp.exe"), "a comment is not a name");
+    }
+
+    /// Issue 3325: the built-in programs keep Windows' dialog with no file at all, and one line gives a single one ours back.
+    #[test]
+    fn built_in_programs_need_no_file_and_can_be_switched_off() {
+        for a in super::BUILT_IN_WINDOWS_APPS {
+            assert!(super::keeps_windows_dialog("", &a.to_uppercase()), "{a}");
+        }
+        assert!(!super::keeps_windows_dialog("", "myapp.exe") && !super::keeps_windows_dialog("", ""));
+        let text = super::windows_apps_text(&["myapp.exe".into(), "!firefox.exe".into()]);
+        assert!(!super::keeps_windows_dialog(&text, "firefox.exe"));
+        assert!(super::keeps_windows_dialog(&text, "myapp.exe") && super::keeps_windows_dialog(&text, "PickerHost.exe"));
     }
 
     use super::*;

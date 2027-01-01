@@ -198,8 +198,7 @@ pub fn switch_track(id: ElementId, p: &Palette, on: bool, disabled: bool, toggle
             s
         });
     }
-    let mut track = div()
-        .id(id)
+    let mut track = rf_ui::a11y::switch(div().id(id), if on { crate::t!("Açık") } else { crate::t!("Kapalı") }, on, !disabled)
         .group(group)
         // Tab reaches the switch, Enter / Space flips it (as the classic one)
         .tab_index(0)
@@ -312,7 +311,7 @@ pub fn slider_parts(id: usize, group: SharedString, p: &Palette, inner_w: f32, f
         .h(px(SL_TRACK_H))
         .rounded_full()
         .bg(slider_track_fill(p.dark))
-        .child(div().h_full().w(px(at.fill_w)).rounded_full().bg(p.accent))
+        .child(crate::rtl::from_the_left(div()).h_full().w(px(at.fill_w)).rounded_full().bg(p.accent))
         .into_any_element();
     let (rest, held) = (slider_thumb(false), slider_thumb(true));
     let now = if dragging { held } else { rest };

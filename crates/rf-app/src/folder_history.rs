@@ -3,7 +3,8 @@
 //! (Ctrl+P, `SearchFolderHistory`). The sidebar's recent folders are the last of them ([`listed`]).
 //!
 //! A folder a tab lands on is recorded by [`record`]; the list is written a moment later on a worker, merged with what the file
-//! holds by then, so two rustyfiles processes keep each other's visits. [`rank`] orders the list for what was typed.
+//! holds by then, so two rustyfiles processes keep each other's visits. [`rank`] orders the list for what was typed. Folders on
+//! `history_excluded` are never in it ([`set_excluded`]).
 
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -23,6 +24,7 @@ const PASSING_MS: i64 = 5000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Visit {
+    #[serde(serialize_with = "rf_core::tags::path_as_text")]
     pub path: PathBuf,
     /// When it was last visited (ms since the Unix epoch).
     pub last_ms: i64,
@@ -40,6 +42,8 @@ struct Store {
     listed: Vec<PathBuf>,
     /// What [`forget`] took out in this run: a [`key`] ("" for every folder) and when.
     forgotten: Vec<(String, i64)>,
+    /// `history_excluded`: folders that, with all below them, are never kept (issue 5722).
+    excluded: Vec<String>,
 }
 
 static STORE: LazyLock<Mutex<Store>> = LazyLock::new(|| Mutex::new(Store::default()));
@@ -71,13 +75,19 @@ fn loaded(st: &mut Store) -> &mut Vec<Visit> {
 fn take_in(st: &mut Store, on_disk: Vec<Visit>) {
     st.loaded = true;
     st.visits = merge(std::mem::take(&mut st.visits), on_disk);
-    let Store { visits, forgotten, .. } = st;
+    let Store { visits, forgotten, excluded, .. } = st;
+    // (another process's file may still hold a folder left out since)
+    visits.retain(|v| !is_excluded(&v.path, excluded));
     visits.retain(|v| !forgotten.iter().any(|(k, at)| v.last_ms <= *at && (k.is_empty() || *k == key(&v.path))));
 }
 
-/// The same folder whatever its case or a trailing separator (Windows paths).
+/// The same folder whatever its case or a trailing separator (Windows paths). On Linux "Work" and "work" are two folders.
 fn key(p: &Path) -> String {
-    p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase()
+    let s = p.to_string_lossy();
+    if cfg!(target_os = "linux") && s.starts_with('/') {
+        return s.trim_end_matches('/').to_string();
+    }
+    s.trim_end_matches(['\\', '/']).to_lowercase()
 }
 
 /// Notes a visit to `loc` (folders on disk or the network only; a path carrying a password is never kept).
@@ -90,7 +100,9 @@ pub fn record(loc: &Location) {
     let mut st = STORE.lock();
     // only the list in memory: this runs on the UI thread at every folder load, the first one during the start, so the file is read
     // by the save below on its worker (a visit made before that merges with what the file holds)
-    touch(&mut st.visits, p, now_ms());
+    if !visit_in(&mut st, p, now_ms()) {
+        return;
+    }
     if !st.save_pending {
         st.save_pending = true;
         let _ = std::thread::Builder::new().name("rf-history-save".into()).spawn(|| {
@@ -117,6 +129,51 @@ fn touch(visits: &mut Vec<Visit>, p: &Path, now: i64) {
             visits.insert(0, Visit { path: p.to_path_buf(), last_ms: now, count: 1 });
             visits.truncate(KEEP);
         }
+    }
+}
+
+/// Whether `p` is one of the `excluded` folders or lies below one.
+fn is_excluded(p: &Path, excluded: &[String]) -> bool {
+    let k = key(p);
+    excluded.iter().filter(|e| !e.is_empty()).any(|e| {
+        // whole names only: C:\Foo is not C:\Foobar
+        k.strip_prefix(&key(Path::new(e))).is_some_and(|rest| rest.is_empty() || rest.starts_with(['\\', '/']))
+    })
+}
+
+/// A visit into the list in memory, unless the folder is left out of the history.
+fn visit_in(st: &mut Store, p: &Path, now: i64) -> bool {
+    if is_excluded(p, &st.excluded) {
+        return false;
+    }
+    touch(&mut st.visits, p, now);
+    true
+}
+
+/// Takes the new list of left-out folders and drops what it covers; `true` when the list changed.
+fn exclude_in(st: &mut Store, excluded: &[String]) -> bool {
+    if st.excluded == excluded {
+        return false;
+    }
+    st.excluded = excluded.to_vec();
+    st.visits.retain(|v| !is_excluded(&v.path, excluded));
+    true
+}
+
+/// `history_excluded` as the settings have it now (at the start and on every change). What a new entry covers leaves the file
+/// too, on a worker (issue 5722).
+pub fn set_excluded(excluded: &[String]) {
+    let changed = exclude_in(&mut STORE.lock(), excluded);
+    if changed && !excluded.is_empty() {
+        std::thread::spawn(save);
+    }
+}
+
+/// Puts `dir` on the list of folders left out, once.
+pub fn leave_out(list: &mut Vec<String>, dir: &Path) {
+    let d = dir.to_string_lossy().trim_end_matches('\\').to_string();
+    if !d.is_empty() && !list.iter().any(|e| key(Path::new(e)) == key(dir)) {
+        list.push(d);
     }
 }
 
@@ -199,6 +256,34 @@ pub fn forget(folder: Option<&Path>) {
     std::thread::spawn(save);
 }
 
+/// Those of `visits` that were moved, renamed or deleted since. Reads the disk: on a worker. A folder is only gone when that is certain:
+/// one on the network is not asked for, and one on a drive that is not there now (a USB stick, a locked disk) may come back.
+pub fn gone(visits: &[Visit]) -> Vec<PathBuf> {
+    let missing = |p: &Path| std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    // (Linux mounts a disk into a folder: there the folder's own parent has to be there)
+    let place = |p: &Path| if cfg!(target_os = "linux") { p.parent().map(Path::to_path_buf) } else { p.ancestors().last().map(Path::to_path_buf) };
+    visits
+        .iter()
+        .map(|v| &v.path)
+        .filter(|p| !rf_win::localized::is_network(p) && missing(p) && place(p).is_some_and(|r| r != **p && r.is_dir()))
+        .cloned()
+        .collect()
+}
+
+/// Takes the folders [`gone`] found out of the history.
+pub fn forget_gone(folders: &[PathBuf]) {
+    if folders.is_empty() {
+        return;
+    }
+    let keys: Vec<String> = folders.iter().map(|p| key(p)).collect();
+    let mut st = STORE.lock();
+    st.visits.retain(|v| !keys.contains(&key(&v.path)));
+    let now = now_ms();
+    st.forgotten.extend(keys.into_iter().map(|k| (k, now)));
+    drop(st);
+    std::thread::spawn(save);
+}
+
 /// The `n` folders visited last: no drive, none of `pins`, and none that was only on the way to one inside it.
 fn latest(visits: &[Visit], n: usize, pins: &[PathBuf]) -> Vec<PathBuf> {
     let pins: Vec<String> = pins.iter().map(|p| key(p)).collect();
@@ -274,6 +359,44 @@ mod tests {
         assert_eq!(v[0].last_ms, 4);
     }
 
+    /// The last visited of the two took the other's place in the list, and leaving one out left out both.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn folders_that_differ_in_case_are_two_on_linux() {
+        let (big, small) = (Path::new("/home/ali/Work"), Path::new("/home/ali/work"));
+        let mut v = Vec::new();
+        touch(&mut v, big, 1);
+        touch(&mut v, small, 2);
+        touch(&mut v, Path::new("/home/ali/Work/"), 3);
+        assert_eq!(v.iter().map(|v| v.count).collect::<Vec<_>>(), [2, 1]);
+        let mut out = Vec::new();
+        leave_out(&mut out, small);
+        leave_out(&mut out, small);
+        assert!(is_excluded(&small.join("a"), &out) && !is_excluded(big, &out));
+        leave_out(&mut out, big);
+        assert_eq!(out.len(), 2);
+    }
+
+    /// A folder moved to another place stayed in the list with its old path (Discord, 2026-12-30).
+    #[test]
+    fn a_moved_folder_is_gone_and_one_on_a_missing_drive_is_not() {
+        let root = std::env::temp_dir().join(format!("rf-history-gone-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("a").join("Configs")).unwrap();
+        let (old, new) = (root.join("a").join("Configs"), root.join("Configs"));
+        let mut v: Vec<Visit> = [&old, &new, &root].iter().map(|p| Visit { path: p.to_path_buf(), last_ms: 1, count: 1 }).collect();
+        assert_eq!(gone(&v), [new.clone()]);
+        std::fs::rename(&old, &new).unwrap();
+        assert_eq!(gone(&v), [old]);
+        #[cfg(windows)]
+        if let Some(free) = ('A'..='Z').rev().map(|c| PathBuf::from(format!(r"{c}:\"))).find(|d| !d.exists()) {
+            v = vec![visit(&free.join("Photos").to_string_lossy(), 1, 1), visit(&free.to_string_lossy(), 1, 1)];
+            assert!(gone(&v).is_empty(), "its drive is not there now");
+        }
+        v = vec![visit(r"\\no-such-server\share\x", 1, 1)];
+        assert!(gone(&v).is_empty(), "the network is not asked");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn merging_keeps_the_latest_visit_and_the_larger_count() {
         let m = merge(vec![visit(r"C:\a", 5, 1), visit(r"C:\b", 1, 9)], vec![visit(r"c:\B", 7, 2), visit(r"C:\c", 3, 1)]);
@@ -334,6 +457,56 @@ mod tests {
         let all: Vec<_> = rank(&v, "").into_iter().map(|(_, v)| v.last_ms).collect();
         assert_eq!(all, [3, 2, 1]);
         assert!(rank(&v, "zzz").is_empty());
+    }
+
+    fn left_out(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_left_out_folder_covers_itself_and_what_is_below_it() {
+        let of = |p: &str, e: &str| is_excluded(Path::new(p), &left_out(&[e]));
+        assert!(of(r"C:\Foo", r"c:\foo"));
+        assert!(of(r"c:\FOO\bar\baz", r"C:\Foo"));
+        assert!(of(r"C:\Foo\", r"C:\Foo"), "a trailing separator on the folder");
+        assert!(of(r"C:\Foo\bar", r"C:\Foo\"), "and on the entry");
+        assert!(!of(r"C:\Foobar", r"C:\Foo"), "whole names only");
+        assert!(!of(r"C:\", r"C:\Foo"));
+        assert!(of(r"D:\", r"D:\"), "a drive");
+        assert!(of(r"D:\a\b", r"D:\"));
+        assert!(!of(r"C:\a", r"D:\"));
+        assert!(of(r"\\Server\Share\x", r"\\server\share"));
+        assert!(of(r"\\server\share", r"\\server\share\"));
+        assert!(!of(r"\\server\share2", r"\\server\share"));
+        assert!(!of(r"C:\a", ""), "an empty entry leaves nothing out");
+        assert!(!is_excluded(Path::new(r"C:\a"), &[]));
+    }
+
+    #[test]
+    fn a_visit_to_a_left_out_folder_is_not_recorded() {
+        let mut st = Store::default();
+        exclude_in(&mut st, &left_out(&[r"C:\Secret"]));
+        assert!(!visit_in(&mut st, Path::new(r"c:\secret\inside"), 1));
+        assert!(!visit_in(&mut st, Path::new(r"C:\Secret"), 2));
+        assert!(visit_in(&mut st, Path::new(r"C:\Secrets"), 3));
+        assert_eq!(st.visits, [visit(r"C:\Secrets", 3, 1)]);
+    }
+
+    #[test]
+    fn leaving_a_folder_out_drops_it_from_the_list_and_from_the_file() {
+        let disk = || vec![visit(r"C:\a\b", 5, 1), visit(r"C:\a", 4, 1), visit(r"C:\ab", 3, 1)];
+        let mut st = Store::default();
+        take_in(&mut st, disk());
+        assert!(exclude_in(&mut st, &left_out(&[r"C:\A"])));
+        assert_eq!(st.visits, [visit(r"C:\ab", 3, 1)]);
+        // the save merges the file in before writing: what it writes is without them too
+        take_in(&mut st, disk());
+        assert_eq!(st.visits, [visit(r"C:\ab", 3, 1)]);
+        assert!(!exclude_in(&mut st, &left_out(&[r"C:\A"])), "the same list again");
+        // off the list: new visits are recorded
+        assert!(exclude_in(&mut st, &[]));
+        assert!(visit_in(&mut st, Path::new(r"C:\a"), 9));
+        assert_eq!(st.visits[0], visit(r"C:\a", 9, 1));
     }
 
     #[test]

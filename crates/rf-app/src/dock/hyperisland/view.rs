@@ -252,7 +252,8 @@ fn icon_of(a: &Activity) -> L {
         Activity::Volume { .. } => L::Volume2,
         Activity::Brightness { .. } => L::Sun,
         Activity::Headset { .. } => L::Headphones,
-        Activity::Power { plugged: true, .. } => L::BatteryCharging,
+        Activity::Power { charging: true, .. } => L::BatteryCharging,
+        Activity::Power { plugged: true, .. } => L::BatteryPlugged,
         Activity::Power { .. } => L::BatteryLow,
         Activity::Language { .. } => L::Keyboard,
         Activity::SafeToRemove { .. } => L::Usb,
@@ -277,15 +278,16 @@ fn icon_of(a: &Activity) -> L {
 
 /// What the island says: its main words, the quieter second line (the artist, the drive...) and the level (0 to 1) when it has one.
 fn words_of(a: &Activity) -> (String, Option<String>, Option<f32>) {
-    let pct = |v: f32| format!("{}%", (v.clamp(0.0, 1.0) * 100.0).round() as i32);
+    let pct = |v: f32| crate::i18n::pct((v.clamp(0.0, 1.0) * 100.0).round());
     match a {
         Activity::Volume { muted: true, .. } => (t!("Sessiz").to_string(), None, Some(0.0)),
         Activity::Volume { level, .. } => (pct(*level), None, Some(*level)),
         Activity::Brightness { level } => (pct(*level), None, Some(*level)),
-        Activity::Headset { name, battery } => (name.clone(), battery.map(|b| format!("{b}%")), None),
-        Activity::Power { plugged: true, percent, .. } => (t!("Şarj oluyor").to_string(), percent.map(|p| format!("{p}%")), None),
-        Activity::Power { low: true, percent, .. } => (t!("Pil azaldı").to_string(), percent.map(|p| format!("{p}%")), None),
-        Activity::Power { percent, .. } => (t!("Pilde").to_string(), percent.map(|p| format!("{p}%")), None),
+        Activity::Headset { name, battery } => (name.clone(), battery.map(|b| crate::i18n::pct(f32::from(b))), None),
+        Activity::Power { charging: true, percent, .. } => (t!("Şarj oluyor").to_string(), percent.map(|p| crate::i18n::pct(f32::from(p))), None),
+        Activity::Power { plugged: true, percent, .. } => (t!("Prize takılı").to_string(), percent.map(|p| crate::i18n::pct(f32::from(p))), None),
+        Activity::Power { low: true, percent, .. } => (t!("Pil azaldı").to_string(), percent.map(|p| crate::i18n::pct(f32::from(p))), None),
+        Activity::Power { percent, .. } => (t!("Pilde").to_string(), percent.map(|p| crate::i18n::pct(f32::from(p))), None),
         Activity::Language { code } => (code.clone(), None, None),
         Activity::SafeToRemove { letter, label } => (t!("Çıkarılabilir").to_string(), Some(format!("{label} ({letter}:)")), None),
         Activity::Music { title, artist, .. } => (title.clone(), (!artist.is_empty()).then(|| artist.clone()), None),
@@ -377,10 +379,12 @@ impl Render for HyperView {
             }
         };
         self.release_replaced(cx);
+        let font = super::super::host::dock_font(cx);
         div()
             .id("hyperisland")
             .relative()
             .size_full()
+            .when_some(font, |d, f| d.font_family(f))
             .child(div().absolute().left(px(cap[0])).top(px(cap[1])).w(px(cap[2])).h(px(cap[3])).rounded(px(radius)).bg(capsule_background(fill, ink.capsule, super::super::look::plain() || super::super::look::popup_no_glass())))
             .text_size(px(13.))
             .text_color(ink.text)
@@ -453,9 +457,12 @@ fn notice_card(head: AnyElement, id: usize, actions: &[rules::notice::Action], l
     let mut buttons = h_flex().w_full().gap(px(8.)).justify_center();
     for (i, action) in actions.iter().enumerate() {
         let action = action.clone();
-        let button = div()
-            // A second check can finish during a press and change which action is first.
-            .id(("hi-action", actions.len() * 2 + i))
+        let button = rf_ui::a11y::button(
+            div()
+                // A second check can finish during a press and change which action is first.
+                .id(("hi-action", actions.len() * 2 + i)),
+            action.label.clone(),
+        )
             .min_w_0()
             .max_w(relative(if actions.len() == 2 { 0.48 } else { 1.0 }))
             .h(px(28.))
@@ -580,8 +587,13 @@ fn seek_bar(p: &super::sources::Player, scrub: Option<f32>, bar: Rc<Cell<Bounds<
     let gone = scrub.map_or_else(|| t.position_at(now, p.playing), |s| (t.duration_ms as f64 * f64::from(s)) as u64);
     let time = |ms: u64| div().w(px(TIME_W)).flex_shrink_0().text_size(px(11.)).text_color(ink.quiet).whitespace_nowrap().child(clock(ms));
     let can = p.can_seek;
-    let line = div()
-        .id("hi-seek")
+    let line = div().id("hi-seek");
+    let line = if can {
+        rf_ui::a11y::slider(line, if p.app.is_empty() { format!("{} / {}", clock(gone), clock(t.duration_ms)) } else { p.app.clone() }, f64::from(at), 0.0, 1.0)
+    } else {
+        line
+    };
+    let line = line
         .relative()
         .w(px(BAR_W))
         .h(px(16.))
@@ -612,6 +624,7 @@ fn expanded(
     cx: &mut Context<HyperView>,
 ) -> AnyElement {
     let (main, second, level) = words_of(a);
+    let head_label = main.clone();
     let symbol = match cover {
         Some(c) => gpui::img(c).size(px(44.)).flex_shrink_0().rounded(px(9.)).into_any_element(),
         None => div().size(px(32.)).flex_shrink_0().rounded_full().bg(ink.accent.opacity(0.18)).flex().items_center().justify_center().child(Icon::new(icon_of(a)).size(px(17.)).text_color(ink.accent)).into_any_element(),
@@ -628,7 +641,7 @@ fn expanded(
         if p.sources < 2 {
             return line.into_any_element();
         }
-        line.id("hi-source")
+        rf_ui::a11y::button(line.id("hi-source"), t!("Sonraki kaynak"))
             .cursor_pointer()
             .hover(move |s| s.text_color(ink.text))
             .child(Icon::new(L::Repeat).size(px(11.)))
@@ -658,8 +671,7 @@ fn expanded(
         );
     // (the cover and the words bring the player forward)
     let head = match player.as_ref().is_some_and(|p| !p.aumid.is_empty()) {
-        true => head
-            .id("hi-player")
+        true => rf_ui::a11y::button(head.id("hi-player"), head_label)
             .max_w_full()
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| {
@@ -672,10 +684,9 @@ fn expanded(
     };
     // (before the buttons: their closure holds `cx`)
     let track = player.as_ref().and_then(|p| seek_bar(p, scrub, bar, ink, cx));
-    let button = |id: &'static str, icon: L, t: rf_win::sysstatus::media::Transport, big: bool, on: bool| {
+    let button = |id: &'static str, icon: L, t: rf_win::sysstatus::media::Transport, big: bool, on: bool, tip: &'static str| {
         let d = if big { 36.0 } else { 30.0 };
-        div()
-            .id(id)
+        rf_ui::a11y::menu_button(div().id(id), tip, on)
             .size(px(d))
             .rounded_full()
             .flex()
@@ -704,9 +715,9 @@ fn expanded(
             h_flex()
                 .gap(px(14.))
                 .items_center()
-                .child(button("hi-prev", L::SkipBack, Transport::Previous, false, can.can_previous))
-                .child(button("hi-toggle", if *playing { L::Pause } else { L::Play }, Transport::PlayPause, true, can.can_toggle))
-                .child(button("hi-next", L::SkipForward, Transport::Next, false, can.can_next)),
+                .child(button("hi-prev", L::SkipBack, Transport::Previous, false, can.can_previous, t!("Önceki")))
+                .child(button("hi-toggle", if *playing { L::Pause } else { L::Play }, Transport::PlayPause, true, can.can_toggle, if *playing { t!("Duraklat") } else { t!("Oynat") }))
+                .child(button("hi-next", L::SkipForward, Transport::Next, false, can.can_next, t!("Sonraki"))),
         );
     }
     if let Some(l) = level {

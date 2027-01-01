@@ -11,7 +11,8 @@
 //!
 //! RIGHT-CLICK: all backdrop windows accept right-clicks (`WM_RBUTTONUP`) without activating (`WS_EX_NOACTIVATE`, `MA_NOACTIVATE`) and
 //! forward `(mon, screen_x, screen_y)` to [`on_right_click`] so right-clicking the Dock's backdrop opens the Dock's own menu (just like
-//! Shift+Right-click on an island) instead of clicking through to the desktop. Left clicks are quietly absorbed without stealing focus.
+//! Shift+Right-click on an island) instead of clicking through to the desktop. Left double-clicks (`WM_LBUTTONDBLCLK`) forward `mon` to
+//! [`on_double_click`] without activating (toggling Show Desktop), while single left clicks remain quietly absorbed without stealing focus.
 //!
 //! Z-ORDER: placed strictly BEHIND the monitor's lowest Dock island window (`SetWindowPos` after `behind_hwnd`), so it stays in the
 //! topmost band above maximised application windows while never covering any island, panel, or corner hit-target.
@@ -32,10 +33,11 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, HWND_TOPMOST, IDC_ARROW, LoadCursorW, RegisterClassExW,
-    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
-    ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_RBUTTONUP, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, HWND_TOPMOST, IDC_ARROW, LoadCursorW,
+    RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SWP_NOZORDER, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_ERASEBKGND, WM_LBUTTONDBLCLK,
+    WM_MOUSEACTIVATE, WM_NCDESTROY, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -110,6 +112,12 @@ pub fn wanted(reserve: bool, fullscreen: bool, tucked: bool, maximized: bool, al
     reserve && !fullscreen && !tucked && if hide_maximized { maximized } else { always || maximized }
 }
 
+/// Whether the one Dock ("Tek ada") stands: it is a look at rest, so it stands while the dock is up, whatever the work area or a
+/// maximised window is, and hides only with the dock (a full-screen program, auto hide).
+pub fn wanted_unified(fullscreen: bool, tucked: bool) -> bool {
+    !fullscreen && !tucked
+}
+
 /// Smooth S-curve cubic ease-in-out (`0.0..=1.0` -> `0.0..=1.0`).
 #[inline]
 pub fn ease_in_out_cubic(t: f32) -> f32 {
@@ -129,23 +137,44 @@ pub fn wait_vsync() {
     }
 }
 
+/// A strip of the monitor's edge narrower than this is no room for a dock. As the Windows shell the work area of a dock that keeps no
+/// room (auto-hide) is the monitor less one pixel (`shellhost::workarea`): the bar was then one pixel high, and the islands that leave
+/// their glass to it stood over a maximised window with no background.
+const LEAST_BAND: i32 = 8;
+
 /// Pure geometry: screen rectangle (device px) of the reserved band on `monitor`.
 pub fn band_rect(monitor: Rect, work: Rect, edge: DockEdge, fallback_thickness: i32) -> Rect {
     match edge {
         DockEdge::Bottom => {
-            if work.bottom < monitor.bottom && work.bottom > monitor.top {
+            if work.bottom <= monitor.bottom - LEAST_BAND && work.bottom > monitor.top {
                 Rect::new(monitor.left, work.bottom, monitor.right, monitor.bottom)
             } else {
                 let t = fallback_thickness.clamp(1, monitor.height().max(1));
                 Rect::new(monitor.left, monitor.bottom - t, monitor.right, monitor.bottom)
             }
         }
+        DockEdge::Top => {
+            if work.top >= monitor.top + LEAST_BAND && work.top < monitor.bottom {
+                Rect::new(monitor.left, monitor.top, monitor.right, work.top)
+            } else {
+                let t = fallback_thickness.clamp(1, monitor.height().max(1));
+                Rect::new(monitor.left, monitor.top, monitor.right, monitor.top + t)
+            }
+        }
         DockEdge::Right => {
-            if work.right < monitor.right && work.right > monitor.left {
+            if work.right <= monitor.right - LEAST_BAND && work.right > monitor.left {
                 Rect::new(work.right, monitor.top, monitor.right, monitor.bottom)
             } else {
                 let t = fallback_thickness.clamp(1, monitor.width().max(1));
                 Rect::new(monitor.right - t, monitor.top, monitor.right, monitor.bottom)
+            }
+        }
+        DockEdge::Left => {
+            if work.left >= monitor.left + LEAST_BAND && work.left < monitor.right {
+                Rect::new(monitor.left, monitor.top, work.left, monitor.bottom)
+            } else {
+                let t = fallback_thickness.clamp(1, monitor.width().max(1));
+                Rect::new(monitor.left, monitor.top, monitor.left + t, monitor.bottom)
             }
         }
     }
@@ -177,7 +206,7 @@ pub fn progressive_wipe_clips(
     let mid_clip = middle_win.map(|_| [0.0; 4]);
 
     let left_clip = left_win.and_then(|w| match edge {
-        DockEdge::Bottom => {
+        DockEdge::Bottom | DockEdge::Top => {
             let bar_l = bar_ltrb[0];
             if bar_l >= w.right as f32 {
                 None
@@ -187,7 +216,7 @@ pub fn progressive_wipe_clips(
                 Some([0.0, 0.0, (bar_l - w.left as f32).max(0.0), w.height().max(0) as f32])
             }
         }
-        DockEdge::Right => {
+        DockEdge::Right | DockEdge::Left => {
             let bar_t = bar_ltrb[1];
             if bar_t >= w.bottom as f32 {
                 None
@@ -200,7 +229,7 @@ pub fn progressive_wipe_clips(
     });
 
     let right_clip = right_win.and_then(|w| match edge {
-        DockEdge::Bottom => {
+        DockEdge::Bottom | DockEdge::Top => {
             let bar_r = bar_ltrb[2];
             if bar_r <= w.left as f32 {
                 None
@@ -210,7 +239,7 @@ pub fn progressive_wipe_clips(
                 Some([(bar_r - w.left as f32).max(0.0), 0.0, w.width().max(0) as f32, w.height().max(0) as f32])
             }
         }
-        DockEdge::Right => {
+        DockEdge::Right | DockEdge::Left => {
             let bar_b = bar_ltrb[3];
             if bar_b <= w.top as f32 {
                 None
@@ -252,8 +281,8 @@ pub fn pill_wipe_effects(
     let mut left_fx = GlassEffects::default();
     if let Some((g, w)) = left {
         let (bar_edge, g_outer, g_inner, w_origin, inner_rim_idx) = match edge {
-            DockEdge::Bottom => (bar_ltrb[0], g.left as f32, g.right as f32, w.left as f32, 2usize),
-            DockEdge::Right => (bar_ltrb[1], g.top as f32, g.bottom as f32, w.top as f32, 3usize),
+            DockEdge::Bottom | DockEdge::Top => (bar_ltrb[0], g.left as f32, g.right as f32, w.left as f32, 2usize),
+            DockEdge::Right | DockEdge::Left => (bar_ltrb[1], g.top as f32, g.bottom as f32, w.top as f32, 3usize),
         };
         left_fx.rim_edges[inner_rim_idx] = ((bar_edge - g_inner) / fade_dist).clamp(0.0, 1.0);
         let span = (g_inner - g_outer).max(1.0);
@@ -266,8 +295,8 @@ pub fn pill_wipe_effects(
         } else {
             let extent = (cut - w_origin).max(0.0);
             Some(match edge {
-                DockEdge::Bottom => [0.0, 0.0, extent, w.height().max(0) as f32],
-                DockEdge::Right => [0.0, 0.0, w.width().max(0) as f32, extent],
+                DockEdge::Bottom | DockEdge::Top => [0.0, 0.0, extent, w.height().max(0) as f32],
+                DockEdge::Right | DockEdge::Left => [0.0, 0.0, w.width().max(0) as f32, extent],
             })
         };
     }
@@ -275,8 +304,8 @@ pub fn pill_wipe_effects(
     let mut right_fx = GlassEffects::default();
     if let Some((g, w)) = right {
         let (bar_edge, g_inner, g_outer, w_origin, inner_rim_idx) = match edge {
-            DockEdge::Bottom => (bar_ltrb[2], g.left as f32, g.right as f32, w.left as f32, 0usize),
-            DockEdge::Right => (bar_ltrb[3], g.top as f32, g.bottom as f32, w.top as f32, 1usize),
+            DockEdge::Bottom | DockEdge::Top => (bar_ltrb[2], g.left as f32, g.right as f32, w.left as f32, 0usize),
+            DockEdge::Right | DockEdge::Left => (bar_ltrb[3], g.top as f32, g.bottom as f32, w.top as f32, 1usize),
         };
         right_fx.rim_edges[inner_rim_idx] = ((g_inner - bar_edge) / fade_dist).clamp(0.0, 1.0);
         let span = (g_outer - g_inner).max(1.0);
@@ -289,8 +318,8 @@ pub fn pill_wipe_effects(
         } else {
             let start = (cut - w_origin).max(0.0);
             Some(match edge {
-                DockEdge::Bottom => [start, 0.0, w.width().max(0) as f32, w.height().max(0) as f32],
-                DockEdge::Right => [0.0, start, w.width().max(0) as f32, w.height().max(0) as f32],
+                DockEdge::Bottom | DockEdge::Top => [start, 0.0, w.width().max(0) as f32, w.height().max(0) as f32],
+                DockEdge::Right | DockEdge::Left => [0.0, start, w.width().max(0) as f32, w.height().max(0) as f32],
             })
         };
     }
@@ -318,8 +347,8 @@ pub fn blur_under_weights(
     }
     let overlap_frac = |rect: Rect| -> f32 {
         let (bar_min, bar_max, isl_min, isl_max) = match edge {
-            DockEdge::Bottom => (bar_ltrb[0], bar_ltrb[2], rect.left as f32, rect.right as f32),
-            DockEdge::Right => (bar_ltrb[1], bar_ltrb[3], rect.top as f32, rect.bottom as f32),
+            DockEdge::Bottom | DockEdge::Top => (bar_ltrb[0], bar_ltrb[2], rect.left as f32, rect.right as f32),
+            DockEdge::Right | DockEdge::Left => (bar_ltrb[1], bar_ltrb[3], rect.top as f32, rect.bottom as f32),
         };
         let span = isl_max - isl_min;
         if !bar_min.is_finite() || !bar_max.is_finite() || span <= 0.0 {
@@ -374,7 +403,7 @@ pub fn merge_bar_frame(start: Rect, band: Rect, start_radius: f32, edge: DockEdg
     let cross_rim = 1.0 - smoothstep(0.25, 0.92, t);
 
     match edge {
-        DockEdge::Bottom => {
+        DockEdge::Bottom | DockEdge::Top => {
             let raw_l = lerp(start.left as f32, band.left as f32 - overshoot, e);
             let raw_r = lerp(start.right as f32, band.right as f32 + overshoot, e);
             let l = raw_l.clamp(band.left as f32, band.right as f32);
@@ -388,7 +417,7 @@ pub fn merge_bar_frame(start: Rect, band: Rect, start_radius: f32, edge: DockEdg
             let rim = [smoothstep(0.0, 1.0, l_rem), cross_rim, smoothstep(0.0, 1.0, r_rem), cross_rim];
             ([l, top, r, bottom], radius, rim)
         }
-        DockEdge::Right => {
+        DockEdge::Right | DockEdge::Left => {
             let raw_t = lerp(start.top as f32, band.top as f32 - overshoot, e);
             let raw_b = lerp(start.bottom as f32, band.bottom as f32 + overshoot, e);
             let top = raw_t.clamp(band.top as f32, band.bottom as f32);
@@ -403,6 +432,15 @@ pub fn merge_bar_frame(start: Rect, band: Rect, start_radius: f32, edge: DockEdg
             ([l, top, r, bottom], radius, rim)
         }
     }
+}
+
+/// Pure unified-island frame for the "Tek ada" style: from the middle island's own pill out to `pill`, the bounding rectangle of the
+/// three islands' glasses. Unlike [`merge_bar_frame`] nothing is dissolved: this is still an island (its rim all round, its corner
+/// radius), only one wide enough to hold the three.
+pub fn unified_frame(start: Rect, pill: Rect, radius: f32, t: f32) -> ([f32; 4], f32, [f32; 4]) {
+    let r = radius.max(0.0);
+    let (ltrb, rad) = morph_rect(start, pill, r, r, t.clamp(0.0, 1.0));
+    (ltrb, rad, [1.0; 4])
 }
 
 /// Converts a screen-space `[left, top, right, bottom]` rectangle into window-local `[x, y, w, h]` relative to `win`.
@@ -463,6 +501,26 @@ pub fn render_solid_pixels(width: usize, height: usize, edge: DockEdge, dark: bo
     render_solid_pixels_themed(width, height, edge, dark, None)
 }
 
+/// Moves an existing backdrop window to `(left, top)` preserving its exact size (used during autohide slides).
+pub fn move_monitor_pos(mon: u32, left: i32, top: i32) {
+    let hwnd = {
+        let mut wins = list();
+        let Some(w) = wins.iter_mut().find(|w| w.mon == mon) else { return };
+        let rw = w.spec.rect.width();
+        let rh = w.spec.rect.height();
+        let next = Rect::from_xywh(left, top, rw, rh);
+        if w.spec.rect == next {
+            return;
+        }
+        w.spec.rect = next;
+        w.hwnd
+    };
+    let h = hwnd_of(hwnd);
+    unsafe {
+        let _ = SetWindowPos(h, None, left, top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
+}
+
 pub fn render_solid_pixels_themed(width: usize, height: usize, edge: DockEdge, dark: bool, solid_theme: Option<(u32, u32)>) -> Vec<u32> {
     if width == 0 || height == 0 {
         return Vec::new();
@@ -473,9 +531,20 @@ pub fn render_solid_pixels_themed(width: usize, height: usize, edge: DockEdge, d
         let mut pixels = vec![fill; width * height];
         match edge {
             DockEdge::Bottom => pixels[0..width].fill(border),
+            DockEdge::Top => {
+                // (the hairline is the LAST row on the top edge: the band's inner edge, facing the desktop)
+                let last = (height - 1) * width;
+                pixels[last..last + width].fill(border);
+            }
             DockEdge::Right => {
                 for y in 0..height {
                     pixels[y * width] = border;
+                }
+            }
+            DockEdge::Left => {
+                let at = width.saturating_sub(1);
+                for y in 0..height {
+                    pixels[y * width + at] = border;
                 }
             }
         }
@@ -495,6 +564,15 @@ pub fn render_solid_pixels_themed(width: usize, height: usize, edge: DockEdge, d
                 pixels[y * width..(y + 1) * width].fill(px);
             }
         }
+        DockEdge::Top => {
+            // (the inner edge is the band's last row here: the gradient runs outwards from it, as on the bottom)
+            let den = height.saturating_sub(1);
+            for y in 0..height {
+                let t = den.saturating_sub(y);
+                let px = premul_bgra(lerp_u8(start.0, end.0, t, den), lerp_u8(start.1, end.1, t, den), lerp_u8(start.2, end.2, t, den), lerp_u8(start.3, end.3, t, den));
+                pixels[y * width..(y + 1) * width].fill(px);
+            }
+        }
         DockEdge::Right => {
             let den = width.saturating_sub(1);
             let mut row_colors = vec![0u32; width];
@@ -503,6 +581,16 @@ pub fn render_solid_pixels_themed(width: usize, height: usize, edge: DockEdge, d
             }
             for y in 0..height {
                 pixels[y * width..(y + 1) * width].copy_from_slice(&row_colors);
+            }
+        }
+        DockEdge::Left => {
+            // (the inner edge is the band's last column here, as the top edge's last row)
+            let den = width.saturating_sub(1);
+            for y in 0..height {
+                for x in 0..width {
+                    let t = den.saturating_sub(x);
+                    pixels[y * width + x] = premul_bgra(lerp_u8(start.0, end.0, t, den), lerp_u8(start.1, end.1, t, den), lerp_u8(start.2, end.2, t, den), lerp_u8(start.3, end.3, t, den));
+                }
             }
         }
     }
@@ -523,6 +611,20 @@ pub fn on_right_click(handler: impl Fn(u32, i32, i32) + Send + 'static) {
 /// Clears the right-click callback when the backdrop host stops (issue 1065).
 pub fn clear_right_click() {
     *ON_RIGHT_CLICK.lock().unwrap_or_else(|p| p.into_inner()) = None;
+}
+
+type DoubleClickHandler = Box<dyn Fn(u32) + Send>;
+
+static ON_DOUBLE_CLICK: Mutex<Option<DoubleClickHandler>> = Mutex::new(None);
+
+/// Registers a callback invoked on `WM_LBUTTONDBLCLK` over any backdrop window with `mon_id`.
+pub fn on_double_click(handler: impl Fn(u32) + Send + 'static) {
+    *ON_DOUBLE_CLICK.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(handler));
+}
+
+/// Clears the double-click callback when the backdrop host stops.
+pub fn clear_double_click() {
+    *ON_DOUBLE_CLICK.lock().unwrap_or_else(|p| p.into_inner()) = None;
 }
 
 #[derive(Clone, Copy)]
@@ -665,9 +767,11 @@ pub fn sync(want: &[Spec]) {
         }
     }
     // the screen's corners (Start, Show desktop) stay over the bar: it covers the whole edge, the corners included (issue 4486)
-    let bands: Vec<isize> = list().iter().map(|w| w.hwnd).collect();
-    for band in bands {
-        super::corners::stay_above(band);
+    if !island::topmost_suppressed() {
+        let bands: Vec<isize> = list().iter().map(|w| w.hwnd).collect();
+        for band in bands {
+            super::corners::stay_above(band);
+        }
     }
 }
 
@@ -676,11 +780,23 @@ pub fn clear() {
     sync(&[]);
 }
 
+/// Whether the bar is no longer an always-on-top window while the islands are. Windows takes that place away from a window put behind
+/// one that has lost it for a moment, and nothing gave it back: the bar then lay under every maximised window, and the islands, which
+/// leave their own glass to it, stood there with no background.
+fn slipped(bar: isize, island: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongPtrW};
+    let on_top = |h: isize| h != 0 && unsafe { GetWindowLongPtrW(hwnd_of(h), GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0;
+    on_top(island) && !on_top(bar)
+}
+
 fn update_existing(existing: Win, spec: Spec) {
     let h = hwnd_of(existing.hwnd);
     let rect_changed = existing.spec.rect != spec.rect;
-    let z_changed = existing.spec.behind_hwnd != spec.behind_hwnd
-        || (spec.behind_hwnd != 0 && island::is_above(existing.hwnd, spec.behind_hwnd));
+    let suppressed = island::topmost_suppressed();
+    let z_changed = !suppressed
+        && (existing.spec.behind_hwnd != spec.behind_hwnd
+            || (spec.behind_hwnd != 0 && island::is_above(existing.hwnd, spec.behind_hwnd))
+            || slipped(existing.hwnd, spec.behind_hwnd));
 
     match existing.kind {
         SurfaceKind::Glass => {
@@ -727,7 +843,7 @@ fn update_existing(existing: Win, spec: Spec) {
             if shape_changed || rect_changed {
                 apply_shape_region(h, spec);
             }
-            if z_changed || content_changed {
+            if !suppressed && (z_changed || content_changed) {
                 let after = insert_after(spec.behind_hwnd);
                 unsafe {
                     let _ = SetWindowPos(h, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
@@ -754,6 +870,7 @@ fn register_class(once: &Once, name: PCWSTR) -> Option<windows::Win32::Foundatio
         once.call_once(|| {
             let wc = WNDCLASSEXW {
                 cbSize: size_of::<WNDCLASSEXW>() as u32,
+                style: CS_DBLCLKS,
                 lpfnWndProc: Some(layered_proc),
                 hInstance: hinst.into(),
                 lpszClassName: name,
@@ -779,6 +896,20 @@ fn configure_dwm(h: HWND) {
     }
 }
 
+/// Puts a bar that was just made behind the island. A new window starts as the FIRST of the always-on-top ones, over the islands, so it
+/// is sent behind them while a full-screen program is in front on another monitor too (`suppressed`): `update_existing` leaves the order
+/// alone as long as that lasts, and the bar lay over the icons until the program was left. That moves nothing to the front; only with no
+/// island to stand behind would it, and that waits.
+fn first_place(h: HWND, behind_hwnd: isize, suppressed: bool) {
+    let after = insert_after(behind_hwnd);
+    if suppressed && (after == HWND_TOPMOST || !crate::window::is_topmost(behind_hwnd)) {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowPos(h, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
+}
+
 fn create_glass(spec: Spec) -> Option<Win> {
     static CLASS_ONCE: Once = Once::new();
     let hinst = register_class(&CLASS_ONCE, CLASS_GLASS)?;
@@ -789,10 +920,10 @@ fn create_glass(spec: Spec) -> Option<Win> {
         let h = CreateWindowExW(ex, CLASS_GLASS, w!(""), WS_POPUP, r.left, r.top, r.width(), r.height(), None, None, Some(hinst.into()), None).ok()?;
         configure_dwm(h);
         let hwnd = h.0 as isize;
-        let after = insert_after(spec.behind_hwnd);
-        let _ = SetWindowPos(h, Some(after), r.left, r.top, r.width(), r.height(), SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        let suppressed = island::topmost_suppressed();
+        first_place(h, spec.behind_hwnd, suppressed);
         let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
-        let _ = SetWindowPos(h, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        first_place(h, spec.behind_hwnd, suppressed);
         if !crate::glass::attach_with(hwnd, glass_options_for(spec)) {
             let _ = DestroyWindow(h);
             return None;
@@ -812,9 +943,10 @@ fn create_layered(spec: Spec) -> Option<Win> {
         configure_dwm(h);
         paint_layered_full(h, spec);
         apply_shape_region(h, spec);
-        let after = insert_after(spec.behind_hwnd);
+        let suppressed = island::topmost_suppressed();
+        first_place(h, spec.behind_hwnd, suppressed);
         let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
-        let _ = SetWindowPos(h, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        first_place(h, spec.behind_hwnd, suppressed);
         Some(Win { mon: spec.mon, hwnd: h.0 as isize, kind: SurfaceKind::Layered, spec })
     }
 }
@@ -927,9 +1059,22 @@ fn dispatch_right_click(hwnd: HWND) {
     }
 }
 
+fn dispatch_double_click(hwnd: HWND) {
+    let key = hwnd.0 as isize;
+    let mon = list().iter().find(|w| w.hwnd == key).map(|w| w.mon);
+    let Some(mon) = mon else { return };
+    if let Some(handler) = ON_DOUBLE_CLICK.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+        handler(mon);
+    }
+}
+
 unsafe extern "system" fn layered_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE),
+        WM_LBUTTONDBLCLK => {
+            dispatch_double_click(hwnd);
+            return LRESULT(0);
+        }
         WM_RBUTTONUP => {
             dispatch_right_click(hwnd);
             return LRESULT(0);
@@ -958,6 +1103,113 @@ mod tests {
         assert_eq!(kind_for(Style::MergeBar, false, false), SurfaceKind::Layered);
     }
 
+    /// A bar made while a full-screen program is in front on another monitor stands behind the islands from the start. Real windows, far
+    /// off the screen.
+    #[test]
+    fn a_new_bar_stands_behind_the_islands_during_a_full_screen_program_too() {
+        let ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let window = || unsafe { CreateWindowExW(ex, w!("STATIC"), w!(""), WS_POPUP, -30000, -30000, 10, 10, None, None, None, None) }.unwrap();
+        for suppressed in [false, true] {
+            let (island, bar) = (window(), window());
+            assert!(island::is_above(bar.0 as isize, island.0 as isize), "a new window starts over the ones that are there");
+            first_place(bar, island.0 as isize, suppressed);
+            assert!(island::is_above(island.0 as isize, bar.0 as isize), "suppressed: {suppressed}");
+            assert!(crate::window::is_topmost(bar.0 as isize));
+            // with no island to stand behind it is not brought to the front of the program
+            let other = window();
+            first_place(bar, 0, true);
+            assert!(island::is_above(other.0 as isize, bar.0 as isize));
+            for h in [other, bar, island] {
+                let _ = unsafe { DestroyWindow(h) };
+            }
+        }
+    }
+
+    /// A bar that lost its always-on-top place gets it back at the next look, right behind the islands. Real windows, far off the screen.
+    #[test]
+    fn a_bar_that_fell_under_the_other_windows_comes_back_behind_the_islands() {
+        use windows::Win32::UI::WindowsAndMessaging::HWND_NOTOPMOST;
+        let rect = Rect::new(-30000, -30000, -29900, -29960);
+        let ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let island = unsafe { CreateWindowExW(ex, w!("STATIC"), w!(""), WS_POPUP, rect.left, rect.top, 10, 10, None, None, None, None) }.unwrap();
+        let spec = Spec {
+            mon: 4_000_001,
+            rect,
+            edge: DockEdge::Bottom,
+            style: Style::Solid,
+            dark: true,
+            use_glass: false,
+            shape: [0.0, 0.0, 100.0, 40.0],
+            radius_px: 0.0,
+            rim_edges: [0.0; 4],
+            alpha: 1.0,
+            solid_theme: None,
+            behind_hwnd: island.0 as isize,
+        };
+        let bar = create(spec).unwrap();
+        let low = |after: HWND| unsafe { SetWindowPos(hwnd_of(bar.hwnd), Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) }.unwrap();
+        assert!(!slipped(bar.hwnd, spec.behind_hwnd));
+        low(HWND_NOTOPMOST);
+        assert!(slipped(bar.hwnd, spec.behind_hwnd));
+        update_existing(bar, spec);
+        assert!(!slipped(bar.hwnd, spec.behind_hwnd));
+        assert!(island::is_above(spec.behind_hwnd, bar.hwnd));
+        unsafe {
+            let _ = DestroyWindow(hwnd_of(bar.hwnd));
+            let _ = DestroyWindow(island);
+        }
+    }
+
+    #[test]
+    fn left_double_click_fires_callback_and_single_click_does_not() {
+        use std::sync::{Arc, Mutex};
+        use windows::Win32::UI::WindowsAndMessaging::{GCL_STYLE, GetClassLongPtrW, SendMessageW, WM_LBUTTONDOWN};
+
+        let rect = Rect::new(-30000, -30000, -29900, -29960);
+        let spec = Spec {
+            mon: 4_000_002,
+            rect,
+            edge: DockEdge::Bottom,
+            style: Style::Solid,
+            dark: true,
+            use_glass: false,
+            shape: [0.0, 0.0, 100.0, 40.0],
+            radius_px: 0.0,
+            rim_edges: [0.0; 4],
+            alpha: 1.0,
+            solid_theme: None,
+            behind_hwnd: 0,
+        };
+        let bar = create(spec).unwrap();
+        list().push(bar);
+        let h = hwnd_of(bar.hwnd);
+
+        let style = unsafe { GetClassLongPtrW(h, GCL_STYLE) } as u32;
+        assert_ne!(style & CS_DBLCLKS.0, 0, "backdrop window class must include CS_DBLCLKS");
+
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let hits_cb = Arc::clone(&hits);
+        on_double_click(move |mon| {
+            hits_cb.lock().unwrap().push(mon);
+        });
+
+        unsafe {
+            let _ = SendMessageW(h, WM_LBUTTONDOWN, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+        assert!(hits.lock().unwrap().is_empty(), "single left click must not fire double-click handler");
+
+        unsafe {
+            let _ = SendMessageW(h, WM_LBUTTONDBLCLK, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+        assert_eq!(*hits.lock().unwrap(), vec![spec.mon]);
+
+        clear_double_click();
+        unsafe {
+            let _ = DestroyWindow(h);
+        }
+        list().retain(|w| w.hwnd != bar.hwnd);
+    }
+
     #[test]
     fn wake_recovery_clears_refused_monitors_and_reports_pending_retry() {
         let _ = recover_after_wake();
@@ -976,6 +1228,11 @@ mod tests {
     #[test]
     fn wanted_requires_reserve_visible_and_maximized() {
         assert!(wanted(true, false, false, true, false, false));
+        // the unified Dock needs no reserved band and no maximised window: it stands while the dock is up
+        assert!(wanted_unified(false, false));
+        assert!(!wanted_unified(true, false));
+        assert!(!wanted_unified(false, true));
+        assert!(!wanted_unified(true, true));
         assert!(!wanted(false, false, false, true, false, false));
         assert!(!wanted(true, true, false, true, false, false));
         assert!(!wanted(true, false, true, true, false, false));
@@ -1028,11 +1285,18 @@ mod tests {
         let px = render_solid_pixels_themed(8, 4, DockEdge::Right, true, Some((fill, border)));
         assert!((0..4).all(|y| px[y * 8] == premul_bgra(0x40, 0x40, 0x40, 255) && px[y * 8 + 1] == premul_bgra(0x20, 0x20, 0x20, 255)));
         assert_eq!(render_solid_pixels_themed(8, 4, DockEdge::Bottom, true, None), render_solid_pixels(8, 4, DockEdge::Bottom, true));
+        // (issue 1996: the top edge's hairline is its last row — the band's inner edge, facing the desktop — and the left
+        // edge's its last column, the mirrors of the bottom and right cases)
+        let px = render_solid_pixels_themed(8, 4, DockEdge::Top, true, Some((fill, border)));
+        assert!(px[24..].iter().all(|&p| p == premul_bgra(0x40, 0x40, 0x40, 255)), "top: the last row is the border");
+        assert!(px[..24].iter().all(|&p| p == premul_bgra(0x20, 0x20, 0x20, 255)), "top: the rest is the fill");
+        let px = render_solid_pixels_themed(8, 4, DockEdge::Left, true, Some((fill, border)));
+        assert!((0..4).all(|y| px[y * 8 + 7] == premul_bgra(0x40, 0x40, 0x40, 255) && px[y * 8 + 6] == premul_bgra(0x20, 0x20, 0x20, 255)), "left: the last column is the border");
     }
 
     #[test]
     fn solid_pixels_are_valid_premultiplied_bgra() {
-        for edge in [DockEdge::Bottom, DockEdge::Right] {
+        for edge in [DockEdge::Bottom, DockEdge::Right, DockEdge::Left, DockEdge::Top] {
             for dark in [true, false] {
                 let pixels = render_solid_pixels(16, 12, edge, dark);
                 assert_eq!(pixels.len(), 16 * 12);
@@ -1040,6 +1304,9 @@ mod tests {
                 match edge {
                     DockEdge::Bottom => assert!(pixels[..16].iter().all(|&p| p == expected_start)),
                     DockEdge::Right => assert!((0..12).all(|y| pixels[y * 16] == expected_start)),
+                    // (the mirrored starts: the last row on the top edge, the last column on the left — issue 1996)
+                    DockEdge::Top => assert!(pixels[pixels.len() - 16..].iter().all(|&p| p == expected_start)),
+                    DockEdge::Left => assert!((0..12).all(|y| pixels[y * 16 + 15] == expected_start)),
                 }
                 for &p in &pixels {
                     let a = (p >> 24) & 0xff;
@@ -1122,6 +1389,59 @@ mod tests {
         assert_eq!(rr1, [2480.0, 0.0, 2560.0, 1440.0]);
         assert_eq!(rrad1, 0.0);
         assert_eq!(rrim1, [0.0; 4]);
+    }
+
+    #[test]
+    fn unified_frame_starts_at_the_middle_island_and_ends_as_one_bordered_pill() {
+        let mid = Rect::new(900, 1364, 1660, 1436);
+        let pill = Rect::new(12, 1364, 2548, 1436);
+
+        // t = 0: exactly the middle island, as it is drawn today
+        let (rect0, rad0, rim0) = unified_frame(mid, pill, 24.0, 0.0);
+        assert_eq!(rect0, [900.0, 1364.0, 1660.0, 1436.0]);
+        assert!((rad0 - 24.0).abs() < 0.01);
+        assert_eq!(rim0, [1.0; 4]);
+
+        // halfway: one glass growing over the gaps, still an island: its radius and all four rims stay
+        let (rect_mid, rad_mid, rim_mid) = unified_frame(mid, pill, 24.0, 0.5);
+        assert!(rect_mid[0] < 900.0 && rect_mid[0] > 12.0);
+        assert!(rect_mid[2] > 1660.0 && rect_mid[2] < 2548.0);
+        assert_eq!((rect_mid[1], rect_mid[3]), (1364.0, 1436.0), "its height never changes");
+        assert!((rad_mid - 24.0).abs() < 0.01);
+        assert_eq!(rim_mid, [1.0; 4]);
+
+        // t = 1: exactly the bounding rectangle of the three islands, still rounded and bordered
+        let (rect1, rad1, rim1) = unified_frame(mid, pill, 24.0, 1.0);
+        assert_eq!(rect1, [12.0, 1364.0, 2548.0, 1436.0]);
+        assert_eq!(rad1, 24.0);
+        assert_eq!(rim1, [1.0; 4]);
+    }
+
+    #[test]
+    fn the_unified_pill_is_the_bounding_box_of_the_islands() {
+        let l = Rect::new(10, 1392, 310, 1440);
+        let m = Rect::new(900, 1368, 1660, 1440);
+        let r = Rect::new(2250, 1392, 2550, 1440);
+        // the tallest island sets the top, the outer edges the ends: nothing is squeezed or moved
+        assert_eq!(union_rects(&[l, m, r]), Some(Rect::new(10, 1368, 2550, 1440)));
+        assert_eq!(union_rects(&[l]), Some(l));
+        assert_eq!(union_rects(&[]), None);
+        // a zero-size rectangle (an island that is not drawn) adds nothing
+        assert_eq!(union_rects(&[l, Rect::new(500, 1400, 500, 1440), r]), Some(Rect::new(10, 1392, 2550, 1440)));
+        // a taller side island is followed too
+        let tall = Rect::new(2250, 1368, 2550, 1440);
+        assert_eq!(union_rects(&[l, m, tall]), Some(Rect::new(10, 1368, 2550, 1440)));
+    }
+
+    #[test]
+    fn a_work_area_less_one_pixel_keeps_no_room_and_the_bar_has_its_own_height() {
+        let one = |l, t, r, b| Rect::new(MON.left + l, MON.top + t, MON.right - r, MON.bottom - b);
+        assert_eq!(band_rect(MON, one(0, 0, 0, 1), DockEdge::Bottom, 48), Rect::new(0, 1392, 2560, 1440));
+        assert_eq!(band_rect(MON, one(0, 1, 0, 0), DockEdge::Top, 48), Rect::new(0, 0, 2560, 48));
+        assert_eq!(band_rect(MON, one(0, 0, 1, 0), DockEdge::Right, 48), Rect::new(2512, 0, 2560, 1440));
+        assert_eq!(band_rect(MON, one(1, 0, 0, 0), DockEdge::Left, 48), Rect::new(0, 0, 48, 1440));
+        // room that is kept is taken as it is
+        assert_eq!(band_rect(MON, one(0, 0, 0, 40), DockEdge::Bottom, 48), Rect::new(0, 1400, 2560, 1440));
     }
 
     #[test]

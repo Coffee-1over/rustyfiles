@@ -131,9 +131,9 @@ fn label_of(name: &str) -> String {
 
 // ------------------------------------------------------------------ the view's state
 
-/// Drag payload of a property column's edge.
+/// Drag payload of a property column's edge: the view it belongs to, as `ColumnResize`.
 #[derive(Clone)]
-pub(super) struct PropResize;
+pub(super) struct PropResize(EntityId);
 
 enum Ev {
     /// A value arrived (repaint).
@@ -227,6 +227,11 @@ impl Drop for PropState {
 }
 
 impl PropState {
+    /// Whether the values for a sort by a property are being read: the list keeps its old order until then.
+    pub(super) fn sort_running(&self) -> bool {
+        self.sort_job.is_some()
+    }
+
     /// A sort by a property is the one in force (the fixed columns show no arrow then).
     pub(super) fn sort_active(&self) -> bool {
         self.sort.is_some()
@@ -302,6 +307,29 @@ impl FolderView {
         self.props_visible(cx).iter().map(|(_, c)| f32::from(c.width)).sum()
     }
 
+    /// The header of the built-in Duration column. It sorts as the added property columns do: its values are that property's. (Its
+    /// title did nothing on a click while the "Length" column added beside it sorted: Discord, 2027-01-01.)
+    pub(super) fn duration_header(&self, width: f32, p: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let name: Arc<str> = Arc::from(DURATION_PROP);
+        let sorted = self.props.sort.as_ref().filter(|s| *s.name == *name).map(|s| s.dir);
+        let arrow = if sorted == Some(SortDir::Desc) { L::ChevronDown } else { L::ChevronUp };
+        rf_ui::a11y::toggle_button(h_flex().id("h-duration"), t!("Süre"), sorted.is_some())
+            .relative()
+            .h_full()
+            .px_2()
+            .gap_1()
+            .items_center()
+            .w(px(width))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .cursor_pointer()
+            .hover(|s| s.bg(p.hover))
+            .text_color(if sorted.is_some() { p.text } else { p.text_secondary })
+            .child(div().min_w_0().whitespace_nowrap().overflow_hidden().text_ellipsis().child(t!("Süre")))
+            .when(sorted.is_some(), |d| d.child(Icon::new(arrow).size(icon::XS).text_color(p.text_secondary)))
+            .on_click(cx.listener(move |this, _, _, cx| this.props_header_click(&name, cx)))
+    }
+
     /// The header cells of the property columns: a label, an arrow when the list is sorted by it, a handle on the RIGHT edge that
     /// sizes the column and moves the ones after it (as the other columns' do, issue 135), a click to sort.
     pub(super) fn props_header_cells(&self, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -316,8 +344,7 @@ impl FolderView {
             let arrow = if sorted == Some(SortDir::Desc) { L::ChevronDown } else { L::ChevronUp };
             let n2 = name.clone();
             out.push(
-                h_flex()
-                    .id(("h-prop", ix))
+                rf_ui::a11y::toggle_button(h_flex().id(("h-prop", ix)), label_of(&col.name), sorted.is_some())
                     .relative()
                     .h_full()
                     .px_2()
@@ -348,31 +375,8 @@ impl FolderView {
                             .justify_end()
                             .cursor_col_resize()
                             .child(div().w(px(1.)).h_full().bg(p.divider))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    if ev.click_count >= 2 {
-                                        // a double click gives the column its usual width back
-                                        this.props.drag = None;
-                                        this.update_cols(cx, move |cols| {
-                                            let mut c = ChosenColumns::from_setting(&cols.properties);
-                                            c.set_width(ix, pc::DEFAULT_WIDTH);
-                                            cols.properties = c.to_setting();
-                                        });
-                                        return;
-                                    }
-                                    // as the other columns: from the first drag the Name column keeps its width (see `render_header`)
-                                    let name = this.name_now(cx).round();
-                                    if this.name_fixed(cx).is_none() {
-                                        this.name_live = Some(name);
-                                    }
-                                    this.drag_room = (name, this.spare_width(cx));
-                                    let cur = this.props_chosen(cx).get(ix).map_or(pc::DEFAULT_WIDTH, |c| c.width);
-                                    this.props.drag = Some((ix, f32::from(ev.position.x), cur));
-                                }),
-                            )
-                            .on_drag(PropResize, |_, _, _, cx| cx.new(|_| ColumnGhost)),
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.prop_edge_pressed(ix, ev, cx)))
+                            .on_drag(PropResize(cx.entity_id()), |_, _, _, cx| cx.new(|_| ColumnGhost)),
                     )
                     .into_any_element(),
             );
@@ -380,9 +384,59 @@ impl FolderView {
         out
     }
 
+    /// The edges of the property columns just past their lines, one per header cell and as wide as it (see `render_header`, issue 5994).
+    pub(super) fn props_header_grips(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let drawn = self.drawn_widths(cx).props;
+        let mut out = Vec::new();
+        for (n, (ix, col)) in self.props_visible(cx).into_iter().enumerate() {
+            let width = drawn.get(n).copied().unwrap_or(f32::from(col.width));
+            let grip = div()
+                .id(("prop-grip", ix))
+                .absolute()
+                .top_0()
+                .h_full()
+                .w(px(super::GRIP_W))
+                .cursor_col_resize()
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.prop_edge_pressed(ix, ev, cx)))
+                .on_drag(PropResize(cx.entity_id()), |_, _, _, cx| cx.new(|_| ColumnGhost));
+            let place = div().h_full().w(px(width)).flex_shrink_0().relative();
+            out.push(
+                place
+                    .when(width >= f32::from(col.width), |d| d.child(crate::rtl::past_trailing_edge(grip, super::GRIP_W, gpui::layout_rtl())))
+                    .into_any_element(),
+            );
+        }
+        out
+    }
+
+    /// A press on the edge of a property column: a drag from here sizes it, a double click gives it its usual width back.
+    fn prop_edge_pressed(&mut self, ix: usize, ev: &MouseDownEvent, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        if ev.click_count >= 2 {
+            // a double click gives the column its usual width back
+            self.props.drag = None;
+            self.update_cols(cx, move |cols| {
+                let mut c = ChosenColumns::from_setting(&cols.properties);
+                c.set_width(ix, pc::DEFAULT_WIDTH);
+                cols.properties = c.to_setting();
+            });
+            return;
+        }
+        // as the other columns: from the first move the Name column keeps its width (see `render_header`), and then no room is left at
+        // the right end
+        let name = self.name_now(cx).round();
+        let held = self.name_fixed(cx).is_none() && !cx.global::<crate::settings::Settings>().name_column_fills;
+        self.drag_room = (name, if held { 0. } else { self.spare_width(cx) });
+        let cur = self.props_chosen(cx).get(ix).map_or(pc::DEFAULT_WIDTH, |c| c.width);
+        self.props.drag = Some((ix, f32::from(ev.position.x), cur));
+    }
+
     /// The mouse moves while a property column's edge is dragged.
     pub(super) fn props_drag_move(&mut self, e: &DragMoveEvent<PropResize>, cx: &mut Context<Self>) {
         let Some((ix, sx, sw)) = self.props.drag else { return };
+        if e.drag(cx).0 != cx.entity_id() {
+            return;
+        }
         let mut widths: Vec<u16> = self.props_chosen(cx).iter().map(|c| c.width).collect();
         if widths.get(ix).is_none() {
             return;
@@ -404,8 +458,11 @@ impl FolderView {
                 if v.props.save_gen != generation {
                     return;
                 }
-                v.props.drag = None;
-                if let Some(n) = v.name_live.take() {
+                // (the drag stays: the button may still be held after a pause, issue 5994)
+                if cx.global::<crate::settings::Settings>().name_column_fills {
+                    // (the Name column takes the spare room again once the button is up)
+                    v.schedule_col_save(cx);
+                } else if let Some(n) = v.name_live.take() {
                     v.update_cols(cx, |c| c.name_width = n.round().clamp(120., 4000.) as u16);
                 }
                 if let Some(widths) = v.props.live.take() {
@@ -466,9 +523,9 @@ impl FolderView {
     /// The cells of one row: the text of each value that has arrived, nothing for the others.
     pub(super) fn props_cells(&self, ctx: &PropRowCtx, ei: u32, p: &Palette, cx: &Context<Self>) -> Vec<AnyElement> {
         let e = &self.entries[ei as usize];
-        // a folder has a value only in the Comment column from its note (issue 2038) and a
-        // folder link in the Link target column (issue 4784)
-        let folder_note = ctx.cols.iter().any(|(name, _)| &**name == wp::COMMENT);
+        // a folder has a value in the Comment column from its note (issue 2038), in Rating from
+        // its desktop.ini (issue 6058), and a folder link in the Link target column (issue 4784)
+        let folder_note = ctx.cols.iter().any(|(name, _)| &**name == wp::COMMENT || &**name == wp::RATING);
         let folder_link = e.link && ctx.cols.iter().any(|(name, _)| &**name == wp::LINK_TARGET);
         let path = ((!e.is_dir() || folder_note || folder_link) && !e.is_cloud_placeholder()).then(|| self.path_of(ei)).flatten();
         let guard = path.as_ref().map(|_| cache().lock());
@@ -476,10 +533,17 @@ impl FolderView {
             .iter()
             .map(|(name, width)| {
                 let text: Option<Arc<str>> = match (&path, &guard) {
-                    (Some(path), Some(g)) => g.get(path, e.size, e.modified_ms, name).map(|c| c.text.clone()).filter(|t| !t.is_empty()),
+                    (Some(path), Some(g)) => g.get(path, e.size, e.modified_ms, name).and_then(|c| {
+                        if &**name == wp::RATING {
+                            // Show Windows' 0-99 rating tiers as five star glyphs instead of a raw number (issue 6058).
+                            pc::rating_cell_stars(c).map(|s| Arc::from(pc::rating_stars_text(s)))
+                        } else {
+                            (!c.text.is_empty()).then(|| c.text.clone())
+                        }
+                    }),
                     _ => None,
                 };
-                let right = kind_of(name) == PropKind::Number;
+                let right = &**name != wp::RATING && kind_of(name) == PropKind::Number;
                 div()
                     .w(px(*width))
                     .flex_shrink_0()
@@ -531,13 +595,13 @@ impl FolderView {
             let now = Instant::now();
             // true: nothing to read for this row (a folder, an online-only file, its values are in, or it
             // ran out of time a moment ago)
-            let comment_wanted = names.iter().any(|n| &**n == wp::COMMENT);
+            let comment_wanted = names.iter().any(|n| &**n == wp::COMMENT || &**n == wp::RATING);
             let link_wanted = names.iter().any(|n| &**n == wp::LINK_TARGET);
             let done = |vi: usize| -> bool {
                 let Some(&ei) = self.visible.get(vi) else { return true };
                 let e = &self.entries[ei as usize];
-                // a folder is read only for its note and only when Explorer would honour it
-                // (issue 2038), and a folder link for its target (issue 4784)
+                // a folder is read only for its note or rating and only when Explorer would honour
+                // desktop.ini (issues 2038, 6058), and a folder link for its target (issue 4784)
                 let folder_read = (comment_wanted && e.attrs & (rf_core::attrs::READONLY | rf_core::attrs::SYSTEM) != 0)
                     || (link_wanted && e.link);
                 if e.is_cloud_placeholder() || (e.is_dir() && !folder_read) {
@@ -651,6 +715,7 @@ impl FolderView {
             Some(s) if s.name == *name => s.dir.flip(),
             _ => SortDir::Asc,
         };
+        self.reveal_after_sort = true;
         self.props.sort = Some(PropSort { name: name.clone(), dir, by_column: true });
         // (only the folders' end: the direction itself comes with the finished sort)
         let SortSpec { dirs_first, files_first, .. } = super::folders_follow(SortSpec { dir, ..self.sort }, cx.global());
@@ -668,6 +733,7 @@ impl FolderView {
         if self.loading || !self.props_local() {
             return;
         }
+        self.reveal_after_sort = true;
         self.props.sort = Some(PropSort { name, dir: self.sort.dir, by_column: false });
         self.props_start_job(Purpose::Sort, cx);
         self.remember_layout(cx);
@@ -791,6 +857,7 @@ impl FolderView {
                 // nothing was changed: the list stays as it was
                 if is_sort {
                     self.props.sort = None;
+                    self.reveal_after_sort = false;
                 } else {
                     self.props.group = None;
                 }
@@ -961,6 +1028,15 @@ impl FolderView {
         true
     }
 
+    /// Sorts by the property column again when the list is sorted by one. `false`: it is not.
+    pub(super) fn props_sort_again(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.props.sort.is_none() {
+            return false;
+        }
+        self.props_start_job(Purpose::Sort, cx);
+        true
+    }
+
     /// The fixed sort a click on a fixed column's header starts, as `SortSpec::toggled` does for a new key.
     pub(super) fn props_fixed_sort(&self, key: SortKey) -> SortSpec {
         let dir = match key {
@@ -980,7 +1056,8 @@ impl FolderView {
         // (a sort from the Sort menu has no column to lose; one from a header only while its column can be shown, in Details)
         let column_sort = self.props.sort.as_ref().filter(|s| s.by_column && self.view_mode == ViewMode::Details).map(|s| &*s.name);
         // (a group comes from the Group menu, which offers the folder's own properties too: no column to lose either)
-        prune_needed(column_sort, None, |n| chosen.contains(n))
+        let duration = self.col_prefs(cx).duration;
+        prune_needed(column_sort, None, |n| has_column(&chosen, duration, n))
     }
 
     /// A chosen column was removed while the list was sorted or grouped by it. Does nothing (no rebuild,
@@ -989,10 +1066,8 @@ impl FolderView {
         if !self.props_stale(cx) {
             return;
         }
-        let chosen = self.props_chosen(cx);
-        if self.props.sort.as_ref().is_some_and(|s| s.by_column && self.view_mode == ViewMode::Details && !chosen.contains(&s.name)) {
-            self.props_drop_sort();
-        }
+        // (only a sort can be stale, see `props_stale`)
+        self.props_drop_sort();
         self.rebuild_visible();
         cx.notify();
     }
@@ -1024,13 +1099,18 @@ impl FolderView {
             })
             .checked(on)
         };
-        let mut items = vec![
-            fixed(t!("Değiştirme tarihi"), c.modified, |c| c.modified = !c.modified),
-            fixed(t!("Oluşturma tarihi"), c.created, |c| c.created = !c.created),
-            fixed(t!("Tür"), c.kind, |c| c.kind = !c.kind),
-            fixed(t!("Boyut"), c.size, |c| c.size = !c.size),
-            fixed(t!("Süre"), c.duration, |c| c.duration = !c.duration),
-        ];
+        // (the rows are the columns this list can show, by the names its header has: in search results the type's column is the
+        // Location, a creation date is never shown, and a duration only on a local disk; ticking those did nothing, issue 7692)
+        let search = self.is_search();
+        let mut items = vec![fixed(t!("Değiştirme tarihi"), c.modified, |c| c.modified = !c.modified)];
+        if !search {
+            items.push(fixed(t!("Oluşturma tarihi"), c.created, |c| c.created = !c.created));
+        }
+        items.push(fixed(if search { t!("Konum") } else { t!("Tür") }, c.kind, |c| c.kind = !c.kind));
+        items.push(fixed(t!("Boyut"), c.size, |c| c.size = !c.size));
+        if self.props_local() {
+            items.push(fixed(t!("Süre"), c.duration, |c| c.duration = !c.duration));
+        }
         let chosen = self.props_chosen(cx);
         if !chosen.is_empty() {
             items.push(Item::Separator);
@@ -1102,7 +1182,7 @@ struct JobInput {
     id: u64,
     purpose: Purpose,
     base: PathBuf,
-    entries: Vec<Entry>,
+    entries: Arc<Vec<Entry>>,
     name: Arc<str>,
     kind: PropKind,
     spec: SortSpec,
@@ -1138,7 +1218,7 @@ fn gather(
     for (ci, chunk) in entries.chunks(2048).enumerate() {
         let guard = cache.lock();
         for (k, e) in chunk.iter().enumerate() {
-            let folder_read = (&**name == wp::COMMENT && e.attrs & (rf_core::attrs::READONLY | rf_core::attrs::SYSTEM) != 0)
+            let folder_read = ((&**name == wp::COMMENT || &**name == wp::RATING) && e.attrs & (rf_core::attrs::READONLY | rf_core::attrs::SYSTEM) != 0)
                 || (&**name == wp::LINK_TARGET && e.link);
             if e.is_cloud_placeholder() || (e.is_dir() && !folder_read) {
                 cells.push(PropCell::empty());
@@ -1211,6 +1291,11 @@ fn prune_needed(sort: Option<&str>, group: Option<&str>, is_chosen: impl Fn(&str
     sort.is_some_and(|n| !is_chosen(n)) || group.is_some_and(|n| !is_chosen(n))
 }
 
+/// Whether a column shows the property `name`: one of the added ones, or the built-in Duration column.
+fn has_column(chosen: &ChosenColumns, duration_shown: bool, name: &str) -> bool {
+    chosen.contains(name) || (duration_shown && name == DURATION_PROP)
+}
+
 /// A hash of the files on the rows `first..=last` in their order: when another file is on a row (a
 /// sort, a filter or a fold changed the list) the plan of what to read has to be made again.
 fn visible_hash(visible: &[u32], first: usize, last: usize) -> u64 {
@@ -1256,19 +1341,20 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Instant;
 
+    use rf_core::propcols::{PropCell, PropValue};
     use rf_core::{SortDir, SortKey, SortSpec};
 
     // (not `use super::*`: that brings gpui's `test` attribute macro into scope and #[test] then loops)
     use super::{
         BACKOFF_CAP, Backoff, JobHandle, PropState, duration_clock, follows_property_sort, plain_local_path,
-        prune_needed, spec_of_property_sort, visible_hash,
+        has_column, prune_needed, spec_of_property_sort, visible_hash,
     };
     // Only the Windows batch reader uses FakeSource and its test fixtures (#5071).
     #[cfg(windows)]
     use {
         std::time::Duration,
         parking_lot::Mutex,
-        rf_core::propcols::{PropCache, PropCell, PropValue},
+        rf_core::propcols::PropCache,
         rf_core::{Entry, EntryKind},
         rf_win::propcols::{FakeSource, ReadFail},
         super::{Progress, RETRY_AFTER, backoff, gather, pc, wp},
@@ -1384,6 +1470,16 @@ mod tests {
         assert!(prune_needed(Some("System.Media.Duration"), Some("System.Music.Artist"), chosen));
         // nothing chosen at all
         assert!(prune_needed(Some("System.Media.Duration"), None, |_| false));
+    }
+
+    #[test]
+    fn a_sort_by_the_built_in_duration_column_stays_while_that_column_is_shown() {
+        use rf_core::propcols::ChosenColumns;
+        let (none, duration) = (ChosenColumns::default(), ChosenColumns::from_setting(&["System.Media.Duration:140".to_string()]));
+        assert!(has_column(&none, true, "System.Media.Duration"));
+        assert!(!has_column(&none, false, "System.Media.Duration"), "the column was hidden");
+        assert!(has_column(&duration, false, "System.Media.Duration"), "added with the other properties");
+        assert!(!has_column(&none, true, "System.Music.Artist"));
     }
 
     #[test]

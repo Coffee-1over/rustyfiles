@@ -10,7 +10,6 @@ mod state;
 mod textarea;
 mod visual;
 
-pub(crate) use visual::Edges;
 pub(crate) use accessibility::text_runs;
 
 use gpui::{Entity, EventEmitter, FocusHandle, Focusable, Pixels, SharedString, Subscription, Task};
@@ -20,17 +19,29 @@ use std::time::Instant;
 use textarea::Rows;
 
 pub use field::Input;
-pub use keys::{Edit, NextField, PreviousField};
+pub use keys::{Edit, NextField, PreviousField, step, word_at};
 pub(crate) use keys::bindings;
+pub use layout::{grapheme_stop, inset, reveal};
 pub use textarea::Textarea;
-pub use visual::{first_strong_is_rtl, has_rtl};
+pub use visual::{Edges, first_strong_is_rtl, has_rtl};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InputEvent {
     Focus,
     Blur,
     Change,
+    /// The text has a Korean syllable in it that the input method is still composing, or had one until Backspace took it apart.
+    /// `Change` follows when it is done. Only for search boxes, which then read `search_text`: a field that checks its text or writes
+    /// into it waits for `Change`.
+    Composing,
     PressEnter { secondary: bool, shift: bool },
+}
+
+impl InputEvent {
+    /// Whether a search box has something new to search for.
+    pub fn changes_search(&self) -> bool {
+        matches!(self, InputEvent::Change | InputEvent::Composing)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -55,8 +66,14 @@ pub struct InputState {
     masked: bool,
     menu_enabled: bool,
     composition: Option<Composition>,
+    /// Waits until the typing rests, then sends `Composing`.
+    settling: Option<Task<()>>,
+    /// `Composing` was sent since the last `Change`.
+    told: bool,
     undo: Vec<Value>,
     redo: Vec<Value>,
+    /// What the last edit took out of the text; `None` when that is not known (undo, several carets).
+    replaced: Option<SharedString>,
     typing: Option<Instant>,
     layout: Option<layout::Layout>,
     visual_path: std::cell::OnceCell<Vec<usize>>,

@@ -173,13 +173,19 @@ fn appearance_pack(pack: &str, dark: bool, packs: &[String]) -> String {
         .unwrap_or_else(|| pack.to_string())
 }
 
+/// The installed pack `pack` is a variant of: `Papirus` for `Papirus-Dark`.
+fn base_pack(pack: &str, packs: &[String]) -> Option<String> {
+    let (base, suffix) = pack.rsplit_once('-')?;
+    (!suffix.is_empty() && packs.iter().any(|p| p == base)).then(|| base.to_string())
+}
+
 /// Resolve the selected pack through `appearance_pack` once per pack and appearance.
-fn effective_pack(pack: &str) -> String {
+fn effective_pack(pack: &str, dark: bool) -> String {
     if pack.is_empty() {
         return String::new();
     }
     let cache = EFFECTIVE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = (pack.to_owned(), crate::settings::effective_dark());
+    let key = (pack.to_owned(), dark);
     if let Some(hit) = cache.lock().unwrap().get(&key) {
         return hit.clone();
     }
@@ -399,23 +405,24 @@ fn read_asset(path: &Path) -> Option<Vec<u8>> {
     std::fs::read(path).ok()
 }
 
+/// How a drawing that comes from anywhere is read (`rf_win::look::decode::svg_resolvers`: no local files, one list of fonts).
+#[cfg(windows)]
+pub(crate) use rf_win::look::decode::svg_resolvers;
+
+#[cfg(not(windows))]
+pub(crate) fn svg_resolvers() -> resvg::usvg::Resolvers<'static> {
+    use resvg::usvg;
+    static FONTS: std::sync::LazyLock<usvg::FontdbResolver> = std::sync::LazyLock::new(usvg::FontdbResolver::system);
+    usvg::Resolvers {
+        image_href: usvg::ImageHrefResolver { resolve_data: usvg::ImageHrefResolver::default_data_resolver(), resolve_string: Box::new(|_, _, _| None) },
+        font: &*FONTS,
+    }
+}
+
 pub(crate) fn raster_svg_bytes(svg: &[u8], px: u32) -> Option<Arc<RenderImage>> {
     use resvg::{tiny_skia, usvg};
-    static FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
-    let mut opt = usvg::Options::default();
     // A pack is user-installed third-party content: `<image href>` must not open local files.
-    opt.image_href_resolver = usvg::ImageHrefResolver {
-        resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
-        resolve_string: Box::new(|_, _| None),
-    };
-    opt.fontdb = FONTS
-        .get_or_init(|| {
-            let mut db = usvg::fontdb::Database::new();
-            db.load_system_fonts();
-            Arc::new(db)
-        })
-        .clone();
-    let tree = usvg::Tree::from_data(&svg, &opt).ok()?;
+    let tree = usvg::Tree::from_data(svg, &usvg::Options::default(), &svg_resolvers()).ok()?;
     let px = raster_px(px);
     let scale = px as f32 / tree.size().width().max(tree.size().height()).max(1.);
     let mut pix = tiny_skia::Pixmap::new(px, px)?;
@@ -569,22 +576,30 @@ pub fn prewarm(pack: &str) {
     if pack.is_empty() {
         return;
     }
+    let dark = crate::settings::effective_dark();
     for name in PREWARM_NAMES {
         for px in [crate::image_cache::ICON_PX, 64] {
-            let _ = image_for_names(pack, &[name], px);
+            let _ = image_for_names(pack, dark, &[name], px);
         }
     }
 }
 
 /// Look up explicit freedesktop icon names, first match wins. Used for locations (drives, WSL,
-/// Downloads) where a file kind is too generic.
-pub fn image_for_names(pack: &str, names: &[&str], px: u32) -> Option<Arc<RenderImage>> {
-    let pack = effective_pack(pack);
+/// Downloads) where a file kind is too generic. `dark` comes from the asker: read here, on a worker, it could already be the one
+/// after a switch, and the picture would be kept as the other appearance's.
+pub fn image_for_names(pack: &str, dark: bool, names: &[&str], px: u32) -> Option<Arc<RenderImage>> {
+    let pack = effective_pack(pack, dark);
     let key = (pack.clone(), names.join("\0"), px);
     let path = cached_path(key, || {
         let (root, t) = theme(&pack)?;
         let mut visited = vec![pack.clone()];
-        find_icon(&root, &t, names, px, &mut visited)
+        find_icon(&root, &t, names, px, &mut visited).or_else(|| {
+            // (Papirus-Light and Papirus-Dark hold little more than links into Papirus, and unpacking without administrator rights
+            // leaves the links out: the pack they belong to still has the icon)
+            let base = base_pack(&pack, &available_packs())?;
+            let (root, t) = theme(&base)?;
+            find_icon(&root, &t, names, px, &mut vec![pack.clone(), base])
+        })
     })?;
     decode(&path, px)
 }
@@ -704,7 +719,7 @@ pub fn image(theme: IconThemePref, pack: &str, cat: Category, ext: &str, px: u32
         IconThemePref::Windows | IconThemePref::Legacy => None,
         IconThemePref::Freedesktop => {
             let names = image_names(cat, ext);
-            image_for_names(pack, &names, px)
+            image_for_names(pack, crate::settings::effective_dark(), &names, px)
         }
     }
 }
@@ -1045,6 +1060,15 @@ mod tests {
         let found = find_icon(&root, &t, FOLDER_NAMES, 32, &mut Vec::new()).unwrap();
         assert_eq!(found, root.join("places/scalable/folder.svg"), "32px folder lookup skips actions, symbolic and 16pt panel glyphs");
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn a_variant_falls_back_to_the_pack_it_belongs_to() {
+        let packs = ["Papirus", "Papirus-Dark", "Tela-circle"].map(String::from);
+        assert_eq!(base_pack("Papirus-Dark", &packs).as_deref(), Some("Papirus"));
+        for alone in ["Papirus", "Tela-circle", "Papirus-", "-Dark", ""] {
+            assert_eq!(base_pack(alone, &packs), None, "{alone}");
+        }
     }
 
     #[test]

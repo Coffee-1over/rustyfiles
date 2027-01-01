@@ -60,7 +60,7 @@ pub(crate) fn command() -> Command {
 /// `WSLENV` with the variables of our Git commands added to what it already names.
 fn shared_with_wsl(current: Option<&str>) -> String {
     let mut names: Vec<&str> = current.unwrap_or_default().split(':').filter(|n| !n.is_empty()).collect();
-    for ours in ["GIT_TERMINAL_PROMPT", "GIT_OPTIONAL_LOCKS", "GIT_NO_LAZY_FETCH", "GIT_ALLOW_PROTOCOL"] {
+    for ours in ["GIT_TERMINAL_PROMPT", "GIT_OPTIONAL_LOCKS", "GIT_NO_LAZY_FETCH", "GIT_ALLOW_PROTOCOL", "LC_MESSAGES"] {
         if !names.iter().any(|n| n.split('/').next() == Some(ours)) {
             names.push(ours);
         }
@@ -218,14 +218,17 @@ pub(crate) fn refused<'a>(args: impl Iterator<Item = &'a OsStr>) -> Option<Strin
     // wslgit puts what these commands print through a shell too, and takes the word for one wherever it stands among the arguments
     // (a folder or a branch named "remote")
     const PRINT_THROUGH_SHELL: [&str; 3] = ["rev-parse", "remote", "init"];
-    let (mut command_seen, mut config_next) = (false, false);
+    let (mut command_seen, mut config_next, mut names_only) = (false, false, false);
     for arg in args {
         let Some(arg) = arg.to_str() else { return Some(arg.to_string_lossy().into_owned()) };
         let fine = if config_next {
             config_next = false;
             is_plain_config(arg)
         } else if command_seen {
-            is_plain(arg) && !PRINT_THROUGH_SHELL.contains(&arg)
+            // (after `--` come file names: one that begins like our own `--format=` texts is not one of them)
+            let ours = names_only && arg.starts_with("--format=");
+            names_only |= arg == "--";
+            !ours && is_plain(arg) && !PRINT_THROUGH_SHELL.contains(&arg)
         } else {
             config_next = arg == "-c";
             command_seen = !arg.starts_with('-');
@@ -282,11 +285,11 @@ mod tests {
 
     #[test]
     fn our_variables_are_shared_with_wsl_once() {
-        const OURS: &str = "GIT_TERMINAL_PROMPT:GIT_OPTIONAL_LOCKS:GIT_NO_LAZY_FETCH:GIT_ALLOW_PROTOCOL";
+        const OURS: &str = "GIT_TERMINAL_PROMPT:GIT_OPTIONAL_LOCKS:GIT_NO_LAZY_FETCH:GIT_ALLOW_PROTOCOL:LC_MESSAGES";
         assert_eq!(shared_with_wsl(None), OURS);
         assert_eq!(shared_with_wsl(Some("")), OURS);
         assert_eq!(shared_with_wsl(Some("A/p:B")), format!("A/p:B:{OURS}"));
-        assert_eq!(shared_with_wsl(Some("GIT_OPTIONAL_LOCKS/u:A")), "GIT_OPTIONAL_LOCKS/u:A:GIT_TERMINAL_PROMPT:GIT_NO_LAZY_FETCH:GIT_ALLOW_PROTOCOL");
+        assert_eq!(shared_with_wsl(Some("GIT_OPTIONAL_LOCKS/u:A")), "GIT_OPTIONAL_LOCKS/u:A:GIT_TERMINAL_PROMPT:GIT_NO_LAZY_FETCH:GIT_ALLOW_PROTOCOL:LC_MESSAGES");
     }
 
     /// The commands `git` runs, as it runs them.
@@ -309,6 +312,13 @@ mod tests {
             let all: Vec<&str> = C.iter().chain(args.iter()).copied().collect();
             assert_eq!(refuses(&all), None, "{args:?}");
         }
+    }
+
+    #[test]
+    fn a_file_named_like_our_format_texts_is_refused() {
+        let args = |a: &[&str]| refused(a.iter().map(OsStr::new));
+        assert_eq!(args(&["log", "--format=%h", "--", "a.txt"]), None);
+        assert_eq!(args(&["log", "--format=%h", "--", "--format=%PATH%"]).as_deref(), Some("--format=%PATH%"));
     }
 
     #[test]

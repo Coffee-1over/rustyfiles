@@ -248,6 +248,41 @@ impl PropCell {
     }
 }
 
+/// Maps Windows' `System.Rating` integer scale (0..=99) to 0..=5 stars (issue 6058).
+pub fn rating_stars(value: u64) -> u8 {
+    match value {
+        0 => 0,
+        1..=12 => 1,
+        13..=37 => 2,
+        38..=62 => 3,
+        63..=87 => 4,
+        _ => 5,
+    }
+}
+
+/// Five star glyphs for a 1..=5 star rating, or empty for unrated (issue 6058).
+pub fn rating_stars_text(stars: u8) -> &'static str {
+    match stars {
+        1 => "★☆☆☆☆",
+        2 => "★★☆☆☆",
+        3 => "★★★☆☆",
+        4 => "★★★★☆",
+        5 => "★★★★★",
+        _ => "",
+    }
+}
+
+/// Extracts the star count (1..=5) from a `System.Rating` cell, if rated.
+pub fn rating_cell_stars(cell: &PropCell) -> Option<u8> {
+    let raw = match &cell.value {
+        PropValue::Int(v) if *v > 0 => *v as u64,
+        PropValue::Float(v) if *v > 0.0 => *v as u64,
+        _ => return None,
+    };
+    let stars = rating_stars(raw);
+    (stars > 0).then_some(stars)
+}
+
 // ------------------------------------------------------------------ sorting and grouping
 
 /// Every entry's index in the order of a sort by a property. `values` is aligned with `entries`.
@@ -256,12 +291,14 @@ impl PropCell {
 pub fn sort_order(entries: &[Entry], values: &[PropValue], spec: &SortSpec) -> Vec<u32> {
     let empty = PropValue::Empty;
     let mut idx: Vec<u32> = (0..entries.len() as u32).collect();
+    // (a property is never the name: see `set_folders_first_by_name_only`)
+    let mixed = crate::sort::folders_first_by_name_only();
     idx.sort_unstable_by(|&x, &y| {
         let (a, b) = (&entries[x as usize], &entries[y as usize]);
-        if spec.dirs_first && a.is_dir() != b.is_dir() {
+        if spec.dirs_first && !mixed && a.is_dir() != b.is_dir() {
             return if a.is_dir() { Ordering::Less } else { Ordering::Greater };
         }
-        if spec.files_first && a.is_dir() != b.is_dir() {
+        if spec.files_first && !mixed && a.is_dir() != b.is_dir() {
             return if a.is_dir() { Ordering::Greater } else { Ordering::Less };
         }
         let (va, vb) = (values.get(x as usize).unwrap_or(&empty), values.get(y as usize).unwrap_or(&empty));
@@ -301,56 +338,49 @@ pub fn group_keys(cells: &[PropCell], kind: PropKind, month_name: &dyn Fn(u32) -
             })
             .collect();
     }
-    // distinct present values in order, each with the rank it takes
+    // The distinct present values in order, each with the rank it takes. Values that show the same text are one: a length is kept in
+    // 100 ns steps and shown in seconds, and two songs of 3:25 made two groups of the same name (issue #8547).
     let mut present: Vec<usize> = (0..cells.len()).filter(|&i| !cells[i].value.is_empty()).collect();
     present.sort_by(|&a, &b| cells[a].value.cmp_present(&cells[b].value));
-    let mut rank_of = vec![u32::MAX; cells.len()];
-    let mut rank = 0u32;
-    let mut distinct: Vec<usize> = Vec::new(); // first cell of each rank
+    let mut out: Vec<_> = cells.iter().map(|c| if c.value.is_empty() { none.clone() } else { (0, String::new()) }).collect();
+    let mut rank = 0;
     for (k, &i) in present.iter().enumerate() {
-        if k > 0 && cells[present[k - 1]].value.cmp_present(&cells[i].value) != Ordering::Equal {
+        if k > 0 && cells[present[k - 1]].text != cells[i].text && cells[present[k - 1]].value.cmp_present(&cells[i].value) != Ordering::Equal {
             rank += 1;
         }
-        if k == 0 || rank as usize == distinct.len() {
-            distinct.push(i);
-        }
-        rank_of[i] = rank;
+        out[i].0 = rank;
     }
     let numeric = cells.iter().any(|c| matches!(c.value, PropValue::Int(_) | PropValue::Float(_)));
-    let mut out = vec![none; cells.len()];
-    if numeric && distinct.len() > MANY {
+    if numeric && rank as usize >= MANY {
         // ten groups with about as many files each: the label is the range the group covers. A group ends
         // only where the value changes, so files with the same value are never split over two groups.
         let n = present.len();
         let step = n.div_ceil(10).max(1);
-        let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
-        let mut start = 0;
+        let (mut start, mut group) = (0, 0);
         for k in 1..=n {
-            let boundary = k == n || (k - start >= step && rank_of[present[k]] != rank_of[present[k - 1]]);
-            if boundary {
-                groups.push(start..k);
-                start = k;
+            if k < n && (k - start < step || out[present[k]].0 == out[present[k - 1]].0) {
+                continue;
             }
-        }
-        for (b, g) in groups.into_iter().enumerate() {
-            let chunk = &present[g];
+            let chunk = &present[start..k];
             let (lo, hi) = (&cells[chunk[0]].text, &cells[chunk[chunk.len() - 1]].text);
             let label = if lo == hi { lo.to_string() } else { format!("{lo} – {hi}") };
             for &i in chunk {
-                out[i] = (b as u32, label.clone());
+                out[i] = (group, label.clone());
             }
+            start = k;
+            group += 1;
         }
-    } else if !numeric && distinct.len() > MANY_TEXT {
+    } else if !numeric && rank as usize >= MANY_TEXT {
         for &i in &present {
             let first = cells[i].text.chars().next().unwrap_or(' ');
-            let label = if first.is_ascii_digit() { "0–9".to_string() } else { crate::sort::upper(&first.to_string()) };
+            let label = if first.is_ascii_digit() { "0–9".to_string() } else { crate::sort::upper(first.encode_utf8(&mut [0; 4])) };
             // letters in the order of their upper-case form; digits before them
             let order = if first.is_ascii_digit() { 0 } else { 1 + label.chars().next().map_or(0, |c| c as u32) };
             out[i] = (order, label);
         }
     } else {
         for &i in &present {
-            out[i] = (rank_of[i], cells[i].text.to_string());
+            out[i].1 = cells[i].text.to_string();
         }
     }
     out
@@ -524,7 +554,11 @@ pub const COMMON: &[(Category, &[&str])] = &[
 pub fn category_of_ext(ext: &str) -> Option<Category> {
     let e = ext.to_ascii_lowercase();
     let is = |list: &[&str]| list.contains(&e.as_str());
-    if is(&["jpg", "jpeg", "jpe", "png", "heic", "heif", "webp", "avif", "jxl", "tif", "tiff", "gif", "bmp", "dng", "cr2", "cr3", "nef", "arw", "orf", "rw2", "raf", "srw", "pef"]) {
+    if is(&[
+        "jpg", "jpeg", "jpe", "jfif", "png", "heic", "heif", "hif", "webp", "avif", "jxl", "tif", "tiff", "gif", "bmp",
+        "psd", "psb", "pdd", "arw", "cr2", "cr3", "crw", "dng", "erf", "kdc", "mef", "mos", "mrw", "nef", "nrw", "orf",
+        "pef", "raf", "raw", "rw2", "rwl", "sr2", "srf", "srw", "x3f",
+    ]) {
         Some(Category::Pictures)
     } else if is(&["mp3", "flac", "m4a", "aac", "ogg", "oga", "opus", "wav", "wma", "aiff", "aif", "ape", "alac"]) {
         Some(Category::Music)
@@ -629,6 +663,19 @@ mod tests {
         assert_eq!(dominant_category([Some("mp3"), Some("flac")]), Some(Category::Music));
         assert_eq!(dominant_category(std::iter::empty::<Option<&str>>()), None);
         assert!(common_of(Category::Pictures).contains(&"System.Photo.DateTaken"));
+    }
+
+    #[test]
+    fn camera_and_photoshop_files_offer_picture_properties() {
+        for ext in ["CRW", "erf", "kdc", "mef", "mos", "mrw", "NRW", "raw", "rwl", "sr2", "srf", "x3f", "HIF", "JFIF", "PSD", "psb", "pdd"] {
+            assert_eq!(category_of_ext(ext), Some(Category::Pictures), "{ext}");
+        }
+        for ext in ["xmp", "ACR"] {
+            assert_eq!(category_of_ext(ext), None, "{ext}");
+        }
+        let photos = [Some("NRW"), Some("HIF"), Some("psb"), Some("xmp"), Some("ACR")];
+        assert_eq!(dominant_category(photos), Some(Category::Pictures));
+        assert_eq!(dominant_category([Some("NRW"), Some("xmp")]), None);
     }
 
     use super::*;
@@ -748,6 +795,13 @@ mod tests {
         labels.dedup();
         assert_eq!(labels.len(), 10);
         assert_eq!(g[0].1, "0 s – 9 s");
+        let mut tied = nums[..30].to_vec();
+        assert_eq!(group_keys(&tied, PropKind::Number, &|_| unreachable!())[29].0, 29);
+        tied.extend([nums[3].clone(), nums[30].clone(), PropCell::empty()]);
+        let groups = group_keys(&tied, PropKind::Number, &|_| unreachable!());
+        assert_eq!(groups[0].1, "0 s – 3 s");
+        assert_eq!(groups[3], groups[30]);
+        assert_eq!(groups[32].0, u32::MAX);
         assert!(g.windows(2).all(|w| w[0].0 <= w[1].0), "the groups follow the values");
         let texts: Vec<PropCell> = (0..300).map(|i| cell(&format!("{}{i}", if i % 2 == 0 { "alfa" } else { "Beta" }), PropValue::text(&format!("{}{i}", if i % 2 == 0 { "alfa" } else { "Beta" })))).collect();
         let g = group_keys(&texts, PropKind::Text, &|m| m.to_string());
@@ -755,6 +809,27 @@ mod tests {
         labels.sort();
         labels.dedup();
         assert_eq!(labels, vec!["A".to_string(), "B".to_string()]);
+    }
+
+    #[test]
+    fn files_that_show_the_same_length_are_in_one_group() {
+        // a length is kept in 100 ns steps and shown in seconds: two songs of 3:25 stood in two groups called "00:03:25" (#8547)
+        let song = |ms: i64| {
+            let s = ms / 1000;
+            cell(&format!("00:{:02}:{:02}", s / 60, s % 60), PropValue::Int(ms * 10_000))
+        };
+        let album = [song(205_120), song(187_000), song(205_760), PropCell::empty()];
+        let g = group_keys(&album, PropKind::Number, &|_| unreachable!());
+        assert_eq!(g[0], g[2]);
+        assert_eq!(g[0].1, "00:03:25");
+        assert!(g[1].0 < g[0].0, "the shorter song's group comes first");
+        assert_eq!(g[3].0, u32::MAX);
+        // cut into ranges, no two groups share a length either
+        let many: Vec<PropCell> = (0..200).map(|i| song(180_000 + i * 300)).collect();
+        let g = group_keys(&many, PropKind::Number, &|_| unreachable!());
+        for (a, b) in many.iter().zip(&g).zip(many.iter().zip(&g).skip(1)) {
+            assert!(a.0.text != b.0.text || a.1 == b.1, "{} is in {:?} and in {:?}", a.0.text, a.1, b.1);
+        }
     }
 
     #[test]
@@ -888,5 +963,27 @@ mod tests {
         assert_eq!(chooser_rows(&all, "system.zeta"), vec![ChooserRow::Item(4)]);
         assert_eq!(chooser_rows(&all, "  "), chooser_rows(&all, ""));
         assert!(chooser_rows(&all, "yok böyle").is_empty());
+    }
+
+    #[test]
+    fn rating_values_map_to_windows_star_tiers() {
+        assert_eq!(rating_stars(0), 0);
+        assert_eq!(rating_stars(1), 1);
+        assert_eq!(rating_stars(12), 1);
+        assert_eq!(rating_stars(13), 2);
+        assert_eq!(rating_stars(25), 2);
+        assert_eq!(rating_stars(37), 2);
+        assert_eq!(rating_stars(38), 3);
+        assert_eq!(rating_stars(50), 3);
+        assert_eq!(rating_stars(62), 3);
+        assert_eq!(rating_stars(63), 4);
+        assert_eq!(rating_stars(75), 4);
+        assert_eq!(rating_stars(87), 4);
+        assert_eq!(rating_stars(88), 5);
+        assert_eq!(rating_stars(99), 5);
+        assert_eq!(rating_stars_text(0), "");
+        assert_eq!(rating_stars_text(4), "★★★★☆");
+        assert_eq!(rating_cell_stars(&PropCell::new("75", PropValue::Int(75))), Some(4));
+        assert_eq!(rating_cell_stars(&PropCell::new("0", PropValue::Int(0))), None);
     }
 }

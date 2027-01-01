@@ -23,30 +23,6 @@ pub fn read_only_notice(cx: &mut gpui::App) {
 ///
 /// `cut`: the copies go on the clipboard to be moved, and once a paste has moved them all away (within an hour, while nothing else
 /// was copied) the items are deleted from the device: a move off a phone (issue 221: a cut was a copy and the files stayed there).
-/// Copies from a device that have not put their files on the clipboard yet (see [`device_copy_pending`]).
-static PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Holds one copy in [`PENDING`] for as long as it runs.
-struct Pending;
-impl Pending {
-    fn begin() -> Pending {
-        PENDING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Pending
-    }
-}
-impl Drop for Pending {
-    fn drop(&mut self) {
-        PENDING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-/// Whether a copy from a phone (or another device) is still pulling its files: the clipboard is empty until it has, so a paste must
-/// wait for it. Issue 475: a paste made while the pull ran found an empty clipboard and did nothing, without a word; the phone was
-/// then unplugged, which stopped the pull too, and nothing had arrived anywhere.
-pub fn device_copy_pending() -> bool {
-    PENDING.load(std::sync::atomic::Ordering::SeqCst) > 0
-}
-
 pub fn copy_items(cx: &mut gpui::App, items: Vec<ShellChild>, cut: bool) {
     if items.is_empty() {
         return;
@@ -60,7 +36,7 @@ pub fn copy_items(cx: &mut gpui::App, items: Vec<ShellChild>, cut: bool) {
     });
     let names = items.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ");
     let title = format!("{} {}", t!("Cihazdan kopyalanıyor:"), names);
-    let pending = Pending::begin();
+    let pending = crate::archive_view::Pending::begin();
     crate::status_center::start(cx, title, move |_| {
         // (held until the files are on the clipboard, or the copy gave up)
         let _pending = pending;
@@ -75,8 +51,13 @@ pub fn copy_items(cx: &mut gpui::App, items: Vec<ShellChild>, cut: bool) {
         let kind = if cut { rf_win::fileops::Transfer::Move } else { rf_win::fileops::Transfer::Copy };
         let (tx, rx) = std::sync::mpsc::channel();
         let on_clip = real.clone();
-        rf_win::sta::run(move |owner| {
-            let _ = tx.send(rf_win::clipboard::set_files(owner, &on_clip, kind).map(|()| rf_win::clipboard::sequence()));
+        rf_win::sta::run_clipboard(move |owner| {
+            let _ = tx.send(rf_win::clipboard::set_files(owner, &on_clip, kind).map(|()| {
+                if kind == rf_win::fileops::Transfer::Copy {
+                    crate::archive_view::mark_on_clipboard(&on_clip);
+                }
+                rf_win::clipboard::sequence()
+            }));
         });
         let ours = rx.recv().map_err(|_| anyhow::anyhow!("clipboard"))??;
         if cut {
@@ -106,6 +87,9 @@ impl crate::folder_view::FolderView {
         let mut sel: Vec<u32> = self.selected.iter().copied().collect();
         sel.sort_unstable();
         let items: Vec<PathBuf> = if background { Vec::new() } else { sel.iter().filter_map(|&i| self.shell_items.get(i as usize)).map(|c| PathBuf::from(&c.parsing)).collect() };
+        let hidden = crate::ctx_menu::native_hidden_filter(
+            &cx.global::<crate::settings::Settings>().menu, &items, std::path::Path::new(&parsing),
+        );
         let (tx, rx) = futures::channel::oneshot::channel();
         rf_win::sta::run(move |owner| {
             let mut pt = windows::Win32::Foundation::POINT::default();
@@ -113,9 +97,9 @@ impl crate::folder_view::FolderView {
                 let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
             }
             let r = match items.as_slice() {
-                [] => rf_win::ctxmenu::show_for_background(owner, std::path::Path::new(&parsing), (pt.x, pt.y), false, &[]),
-                [one] => rf_win::ctxmenu::show_for_one(owner, one, (pt.x, pt.y), false, &[]),
-                many => rf_win::ctxmenu::show_for_items(owner, many, (pt.x, pt.y), false, &[]),
+                [] => rf_win::ctxmenu::show_for_background(owner, std::path::Path::new(&parsing), (pt.x, pt.y), false, &[], hidden.as_deref()),
+                [one] => rf_win::ctxmenu::show_for_one(owner, one, (pt.x, pt.y), false, &[], hidden.as_deref()),
+                many => rf_win::ctxmenu::show_for_items(owner, many, (pt.x, pt.y), false, &[], hidden.as_deref()),
             };
             let _ = tx.send(r.map_err(|e| format!("{e:#}")));
         });
@@ -150,7 +134,7 @@ pub fn copy_ftp(cx: &mut gpui::App, items: Vec<(String, bool)>, cut: bool) {
     });
     let names = items.iter().map(|(u, _)| u.rsplit('/').next().unwrap_or_default()).collect::<Vec<_>>().join(", ");
     let title = format!("{} {}", t!("Cihazdan kopyalanıyor:"), names);
-    let pending = Pending::begin();
+    let pending = crate::archive_view::Pending::begin();
     crate::status_center::start(cx, title, move |_| {
         // (held until the files are on the clipboard, or the copy gave up)
         let _pending = pending;
@@ -206,14 +190,21 @@ pub fn copy_ftp(cx: &mut gpui::App, items: Vec<(String, bool)>, cut: bool) {
         if real.is_empty() {
             return Err(left.unwrap_or_else(|| anyhow::anyhow!("clipboard")));
         }
+        // (a program they are pasted into may open them where they are, and save there)
+        crate::archive_view::note_as_made(&dest);
         if rf_win::clipboard::sequence() != seq {
             return Ok(true);
         }
         let kind = if cut { rf_win::fileops::Transfer::Move } else { rf_win::fileops::Transfer::Copy };
         let (tx, rx) = std::sync::mpsc::channel();
         let on_clip = real.clone();
-        rf_win::sta::run(move |owner| {
-            let _ = tx.send(rf_win::clipboard::set_files(owner, &on_clip, kind).map(|()| rf_win::clipboard::sequence()));
+        rf_win::sta::run_clipboard(move |owner| {
+            let _ = tx.send(rf_win::clipboard::set_files(owner, &on_clip, kind).map(|()| {
+                if kind == rf_win::fileops::Transfer::Copy {
+                    crate::archive_view::mark_on_clipboard(&on_clip);
+                }
+                rf_win::clipboard::sequence()
+            }));
         });
         let ours = rx.recv().map_err(|_| anyhow::anyhow!("clipboard"))??;
         if cut {
@@ -343,6 +334,8 @@ fn copy_to_temp(items: &[ShellChild]) -> anyhow::Result<Vec<PathBuf>> {
     }
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let dest = crate::archive_view::temp_root().join(format!("cihaz-{stamp:x}"));
+    // earlier copies that are due go first: with the program running for days nothing else cleaned them (issue 8383)
+    crate::archive_view::clean_temp();
     std::fs::create_dir_all(&dest)?;
     if !rf_win::shellfolder::copy_out(&virtual_items, &dest)? {
         return Ok(Vec::new());
@@ -351,6 +344,7 @@ fn copy_to_temp(items: &[ShellChild]) -> anyhow::Result<Vec<PathBuf>> {
     for e in std::fs::read_dir(&dest)? {
         out.push(e?.path());
     }
+    crate::archive_view::note_as_made(&dest);
     Ok(out)
 }
 

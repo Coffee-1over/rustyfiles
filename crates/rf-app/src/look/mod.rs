@@ -12,7 +12,7 @@ pub mod viewer;
 pub mod viewers;
 pub mod window;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui::*;
 
@@ -104,6 +104,10 @@ impl LookManager {
         if m.active.is_some_and(|h| !alive.contains(&h)) {
             m.active = None;
         }
+        // no preview is left to take keys from the list (closed, or pinned)
+        if m.active.is_none() {
+            app::tell_keys(Vec::new());
+        }
         rf_win::look::hook::set_own_windows(hwnds);
     }
 
@@ -114,7 +118,10 @@ impl LookManager {
         if opts.pin {
             Self::pin_current(cx);
         } else if Self::with_active(cx, |v, w, cx| {
-            v.set_path(path.clone(), w, cx);
+            // Raising a covered or minimized preview of the same file keeps its playback and scroll position.
+            if should_reload_on_show(&v.path, v.other.is_some(), &path) {
+                v.set_path(path.clone(), w, cx);
+            }
             if focus_on_open {
                 w.activate_window();
             }
@@ -144,7 +151,7 @@ impl LookManager {
         let s = cx.global::<LookSettings>().clone();
         let work = rect(rf_win::look::win::work_area_at_cursor());
         // a file in a slow place (a network drive) opens off the UI thread, in the window (two compared files always do)
-        let slow = other.is_none() && rf_win::drives::slow_to_read(&path);
+        let slow = other.is_none() && viewer::opens_slowly(&path);
         let (viewer, prepared): (Box<dyn viewer::Viewer>, _) = match &other {
             Some(o) => viewers::compare::open(&path, o, cx),
             None if slow => (Box::new(window::Opening), window::Opening::prepared(&path)),
@@ -165,7 +172,7 @@ impl LookManager {
         let options = gpui::WindowOptions {
             display_id,
             window_bounds: Some(WindowBounds::Windowed(Bounds { origin: point(px(r.x), px(r.y)), size: gpui::size(px(r.w), px(r.h)) })),
-            window_min_size: Some(gpui::size(px(320.), px(180.))),
+            window_min_size: Some(gpui::size(px(geometry::MIN_SIZE.0), px(geometry::MIN_SIZE.1))),
             window_background: backdrop(&s),
             focus: s.look_focus_on_open,
             ..rf_ui::title_bar::window_options()
@@ -176,6 +183,7 @@ impl LookManager {
         let show_in_taskbar = s.look_show_in_taskbar;
         match cx.open_window_sync(options, move |window, cx| {
             let hwnd = window::hwnd_of(window);
+            rf_win::menu_theme::follow(hwnd);
             rf_win::look::win::set_show_in_taskbar(hwnd, show_in_taskbar);
             if topmost {
                 rf_win::look::win::set_topmost(hwnd, true);
@@ -214,6 +222,20 @@ impl LookManager {
         }
     }
 
+    /// Space on a two-file comparison: close when that same pair is already visible on screen,
+    /// otherwise open or switch the preview to compare them (and raise it if covered or minimized).
+    pub fn toggle_compare(left: PathBuf, right: PathBuf, cx: &mut App) {
+        let (left, right) = (native(left), native(right));
+        let same_pair = Self::with_active(cx, |v, _, _| v.path == left && v.other.as_ref() == Some(&right)).unwrap_or(false);
+        match compare_toggle_action(Self::toggle_action_for(cx), same_pair) {
+            ToggleAction::Close => Self::close(cx),
+            ToggleAction::Open | ToggleAction::Raise => {
+                system::app_source(cx);
+                Self::compare(left, right, cx);
+            }
+        }
+    }
+
     /// Two files side by side (Space on two selected files in rustyfiles): in the open window,
     /// else in a new one.
     pub fn compare(left: PathBuf, right: PathBuf, cx: &mut App) {
@@ -221,12 +243,17 @@ impl LookManager {
         let (left, right) = (native(left), native(right));
         let focus_on_open = cx.global::<LookSettings>().look_focus_on_open;
         if Self::with_active(cx, |v, w, cx| {
-            v.set_pair(left.clone(), right.clone(), w, cx);
+            if v.path != left || v.other.as_ref() != Some(&right) {
+                v.set_pair(left.clone(), right.clone(), w, cx);
+            }
             if focus_on_open {
                 w.activate_window();
             }
             if !v.topmost {
                 rf_win::look::win::raise_without_focus(v.hwnd);
+            } else if rf_win::window::is_minimized(v.hwnd) {
+                rf_win::look::win::raise_without_focus(v.hwnd);
+                rf_win::look::win::set_topmost(v.hwnd, true);
             }
         })
         .is_some()
@@ -264,6 +291,11 @@ impl LookManager {
         Self::with_active(cx, |v, w, cx| v.reload(w, cx));
     }
 
+    /// A key the list passed on (`Msg::Key`).
+    pub fn key(key: &str, cx: &mut App) {
+        Self::with_active(cx, |v, w, cx| v.viewer_key(key, w, cx));
+    }
+
     pub fn fullscreen(cx: &mut App) {
         Self::with_active(cx, |_, w, _| w.toggle_fullscreen());
     }
@@ -291,7 +323,7 @@ impl LookManager {
         if let Some(p) = Self::current_path(cx) {
             rf_win::sta::run(move |_| {
                 crate::open_rules_page::follow_file();
-                if let Err(e) = rf_win::openrules::open(&p) {
+                if let Err(e) = rf_win::openrules::open_and_note(&p) {
                     log::warn!("look run: {e:#}");
                 }
             });
@@ -392,6 +424,22 @@ pub enum ToggleAction {
     Close,
 }
 
+/// Whether reusing the open preview for `next` needs to reload its viewer.
+/// Raising a preview that already shows `next` on its own keeps playback and scroll position.
+fn should_reload_on_show(current: &Path, comparing: bool, next: &Path) -> bool {
+    comparing || current != next
+}
+
+/// Pure decision for Space on a two-file comparison: close only when that same pair is already visible;
+/// otherwise open or switch/raise the preview to show the pair.
+fn compare_toggle_action(action: ToggleAction, same_pair: bool) -> ToggleAction {
+    match action {
+        ToggleAction::Close if same_pair => ToggleAction::Close,
+        ToggleAction::Close | ToggleAction::Raise => ToggleAction::Raise,
+        ToggleAction::Open => ToggleAction::Open,
+    }
+}
+
 /// Pure decision for [`LookManager::toggle_action_for`].
 fn toggle_action(
     open: bool,
@@ -465,7 +513,9 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{Toggle, ToggleAction, rects_overlap, toggle_action, toggle_membership};
+    use std::path::Path;
+
+    use super::{Toggle, ToggleAction, compare_toggle_action, rects_overlap, should_reload_on_show, toggle_action, toggle_membership};
 
     fn id(n: &u64) -> u64 {
         *n
@@ -524,5 +574,26 @@ mod tests {
         assert_eq!(toggle_action(true, false, false, Some(true), overlapping, front), ToggleAction::Close);
         assert_eq!(toggle_action(true, false, true, None, overlapping, front), ToggleAction::Close);
         assert_eq!(toggle_action(true, false, false, None, overlapping, front), ToggleAction::Close);
+    }
+
+    #[test]
+    fn compare_toggle_closes_only_when_that_same_pair_is_visible() {
+        assert_eq!(compare_toggle_action(ToggleAction::Open, false), ToggleAction::Open);
+        // Covered or minimized preview raises to compare (whether previously showing a single file or the same pair).
+        assert_eq!(compare_toggle_action(ToggleAction::Raise, false), ToggleAction::Raise);
+        assert_eq!(compare_toggle_action(ToggleAction::Raise, true), ToggleAction::Raise);
+        // Visible preview showing a single file (e.g. the 3rd file before deselecting it) or another pair switches to the new pair.
+        assert_eq!(compare_toggle_action(ToggleAction::Close, false), ToggleAction::Raise);
+        // Visible preview already showing that same pair closes on Space.
+        assert_eq!(compare_toggle_action(ToggleAction::Close, true), ToggleAction::Close);
+    }
+
+    #[test]
+    fn raising_the_same_file_does_not_reload_it() {
+        let a = Path::new(r"C:\clip.mp4");
+        let b = Path::new(r"C:\other.mp4");
+        assert!(!should_reload_on_show(a, false, a), "same single file keeps its viewer");
+        assert!(should_reload_on_show(a, false, b), "different file switches the viewer");
+        assert!(should_reload_on_show(a, true, a), "leaving a two-file comparison reloads the single file");
     }
 }

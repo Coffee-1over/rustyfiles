@@ -4,7 +4,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use gpui::{AnyElement, App, Modifiers, SharedString, Window};
+use gpui::{AnyElement, App, Modifiers, Pixels, SharedString, Window};
 
 /// Dosyanın başından okunan bayt sayısı (tür tanıma için).
 pub const HEAD_LEN: usize = 16 * 1024;
@@ -43,21 +43,51 @@ impl Probe {
         Probe { path: path.to_path_buf(), ext: Probe::ext_of(path), head, is_dir, exists: meta.is_some() }
     }
 
+    /// What the preview of `path` shows: the file itself, or for a shortcut to a document the document (issue 8864: a shortcut to a text
+    /// file had no preview).
+    pub fn shown(path: &Path) -> Probe {
+        if let Some(target) = shortcut_target(path) {
+            let probe = Probe::read(&target);
+            if probe.is_file() {
+                return probe;
+            }
+        }
+        Probe::read(path)
+    }
+
     /// Normal, var olan bir dosya (klasör ya da sanal öğe değil).
     pub fn is_file(&self) -> bool {
         self.exists && !self.is_dir
     }
 }
 
-/// Whether the first bytes look like text: no run of two NULs, and at most 5 % control bytes
-/// (tab, line breaks, form feed and escape don't count). UTF-16 (with a BOM, or with every other
-/// byte zero) is text even though half its bytes are NUL.
+/// The document a shortcut points at, as the shortcut says it: the target itself is not touched (it may be on a drive that sleeps).
+/// None for everything else, a shortcut to a program included, which shows itself.
+pub fn shortcut_target(path: &Path) -> Option<PathBuf> {
+    const PROGRAMS: [&str; 7] = ["exe", "com", "bat", "cmd", "msi", "ps1", "lnk"];
+    if Probe::ext_of(path) != "lnk" {
+        return None;
+    }
+    let target = rf_win::shortcut::resolve(path).ok()?.target;
+    let ext = Probe::ext_of(&target);
+    (!ext.is_empty() && !PROGRAMS.contains(&ext.as_str())).then_some(target)
+}
+
+/// Whether the preview of `path` has to be opened off the UI thread: it, or the document it is a shortcut to, is in a slow place.
+pub fn opens_slowly(path: &Path) -> bool {
+    rf_win::drives::slow_to_read(path) || shortcut_target(path).is_some_and(|t| rf_win::drives::slow_to_read(&t))
+}
+
+/// Whether the first bytes look like text. With a UTF-16 BOM, two zero bytes count as a NUL
+/// only in the same code unit. In "A一" in UTF-16 LE they belong to different letters.
+/// Otherwise, reject consecutive zeros and allow at most 5 % control bytes (tab, line breaks,
+/// form feed and escape don't count), except for UTF-16 with every other byte zero.
 pub fn looks_like_text(head: &[u8]) -> bool {
+    if head.starts_with(&[0xFF, 0xFE]) || head.starts_with(&[0xFE, 0xFF]) {
+        return !head.chunks_exact(2).any(|unit| unit == [0, 0]);
+    }
     if head.windows(2).any(|w| w == [0, 0]) {
         return false;
-    }
-    if head.starts_with(&[0xFF, 0xFE]) || head.starts_with(&[0xFE, 0xFF]) {
-        return true;
     }
     let n = head.len();
     if n >= 8 {
@@ -108,7 +138,15 @@ impl Prepared {
 #[derive(Clone)]
 pub struct MoreItem {
     pub label: SharedString,
+    pub enabled: bool,
     pub action: Rc<dyn Fn(&mut Window, &mut App)>,
+}
+
+impl MoreItem {
+    pub fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
 }
 
 pub trait Viewer: 'static {
@@ -125,8 +163,16 @@ pub trait Viewer: 'static {
     fn take_loaded(&mut self, _loaded: Loaded) {}
     fn prepare(&mut self, f: &Probe, cx: &mut App) -> Prepared;
     fn render(&mut self, window: &mut Window, cx: &mut App) -> AnyElement;
-    fn more_menu(&self) -> Vec<MoreItem> {
+    fn more_menu(&self, _cx: &App) -> Vec<MoreItem> {
         vec![]
+    }
+    /// How far down the window its open "More" menu reaches (0 when closed), told before each `render`. For a viewer that shows its
+    /// content in a window of its own, which would cover the menu.
+    fn menu_reaches(&mut self, _bottom: Pixels, _cx: &mut App) {}
+    /// The plain keys (no Ctrl, Alt, Shift) this viewer does something with now, by GPUI's names: [`Viewer::on_key`] gets them, also from
+    /// the list the preview was opened from when that is switched on (`look_keys_from_list`). Asked at every draw: keep it cheap.
+    fn keys(&self, _cx: &App) -> Vec<&'static str> {
+        Vec::new()
     }
     /// Pencerenin işlemediği (değiştiricili) tuşlar; işlendiyse true.
     fn on_key(&mut self, _key: &str, _mods: &Modifiers, _window: &mut Window, _cx: &mut App) -> bool {
@@ -137,7 +183,31 @@ pub trait Viewer: 'static {
 
 /// Öncelik sırasıyla ilk işleyebilen görüntüleyici (eşit öncelikte kayıt sırası); hiçbiri yoksa Bilgi kartı.
 pub fn pick(probe: &Probe) -> Box<dyn Viewer> {
+    pick_from(super::viewers::all(), probe)
+}
+
+/// [`pick`] with the viewers that the user turned on in Settings.
+pub fn pick_for(probe: &Probe, cx: &mut App) -> Box<dyn Viewer> {
+    let html_page = cx.global::<crate::settings::Settings>().preview_html_page;
+    pick_from(viewers_for(super::config::get(cx), html_page), probe)
+}
+
+#[cfg_attr(not(windows), allow(unused_variables, unused_mut))]
+fn viewers_for(settings: &super::config::LookSettings, html_page: bool) -> Vec<Box<dyn Viewer>> {
     let mut all = super::viewers::all();
+    #[cfg(windows)]
+    if settings.look_f3d {
+        all.push(Box::new(super::viewers::f3d::F3dViewer::default()));
+    }
+    // (one switch with the preview pane, in rustyfiles' own settings: issue 6544)
+    #[cfg(windows)]
+    if html_page {
+        all.push(Box::new(super::viewers::html::HtmlViewer::default()));
+    }
+    all
+}
+
+fn pick_from(mut all: Vec<Box<dyn Viewer>>, probe: &Probe) -> Box<dyn Viewer> {
     all.sort_by_key(|v| std::cmp::Reverse(v.priority()));
     all.into_iter().find(|v| v.can_handle(probe)).unwrap_or_else(|| Box::new(super::viewers::info::InfoCard::default()))
 }
@@ -165,11 +235,55 @@ mod tests {
     }
 
     #[test]
+    fn utf16_le_is_text_when_two_zero_bytes_meet_between_letters() {
+        let head: Vec<_> = "\u{feff}A一".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert!(looks_like_text(&head));
+    }
+
+    #[test]
+    fn utf16_be_is_text_when_two_zero_bytes_meet_between_letters() {
+        let head: Vec<_> = "\u{feff}一A".encode_utf16().flat_map(u16::to_be_bytes).collect();
+        assert!(looks_like_text(&head));
+    }
+
+    #[test]
+    fn a_utf16_bom_does_not_hide_a_null_character() {
+        assert!(!looks_like_text(&[0xFF, 0xFE, b'A', 0, 0, 0]));
+        assert!(!looks_like_text(&[0xFE, 0xFF, 0, b'A', 0, 0]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn f3d_is_asked_only_when_it_is_turned_on() {
+        use crate::look::config::LookSettings;
+        let has_f3d = |s: &LookSettings| viewers_for(s, false).iter().any(|v| v.name() == "f3d");
+        assert!(!has_f3d(&LookSettings::default()), "off by default");
+        assert!(has_f3d(&LookSettings { look_f3d: true, ..Default::default() }));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn html_is_drawn_as_a_page_only_when_it_is_turned_on() {
+        let page = probe("sayfa.html", b"<!doctype html>");
+        let picked = |on| pick_from(viewers_for(&Default::default(), on), &page).name();
+        assert_eq!(picked(false), "document");
+        // (every Windows has a handler for HTML; where it was taken away the text is still shown)
+        let handler = rf_win::preview_host::handler_for(&page.path).is_some();
+        assert_eq!(picked(true), if handler { "html" } else { "document" });
+    }
+
+    #[test]
     fn picks_by_priority() {
         assert_eq!(pick(&probe("a.svg", b"<svg")).name(), "image");
         assert_eq!(pick(&probe("a.zip", b"PK\x03\x04")).name(), "archive");
         // office files are zips, a database is known by its first bytes; HTML is drawn, not listed
         assert_eq!(pick(&probe("book.EPUB", b"PK\x03\x04\x14\0\0\0")).name(), "document");
+        let mut mobi_header = [0; 78];
+        mobi_header[60..68].copy_from_slice(b"BOOKMOBI");
+        for name in ["book.MOBI", "book.azw", "book.azw3", "book.prc"] {
+            assert_eq!(pick(&probe(name, &mobi_header)).name(), "document");
+        }
+        assert_eq!(pick(&probe("other.azw3", &[0; 78])).name(), "hex");
         assert_eq!(pick(&probe("rapor.docx", b"PK\x03\x04")).name(), "document");
         // (a UYAP document is a zip too: it is read as a document, not listed as an archive)
         assert_eq!(pick(&probe("dilekce.udf", b"PK\x03\x04")).name(), "document");
@@ -181,6 +295,8 @@ mod tests {
         assert_eq!(pick(&probe("setup.exe", b"MZ\x90\0\x03\0\0\0")).name(), "info");
         assert_eq!(pick(&probe("notlar.unknownext", b"metin")).name(), "text");
         assert_eq!(pick(&probe("klip.mp4", b"\0\0\0\x18ftypmp42")).name(), "video");
+        // a `.mod` is a camcorder's video only by its content: Go's is text (#8351)
+        assert_eq!(pick(&probe("go.mod", b"module example.com/a\n\ngo 1.24\n")).name(), "text");
         // more table and Markdown extensions, notebooks, font collections
         assert_eq!(pick(&probe("veri.psv", b"a|b\n1|2\n")).name(), "csv");
         assert_eq!(pick(&probe("analiz.qmd", b"# Title\n")).name(), "markdown");
@@ -221,5 +337,30 @@ mod tests {
     #[test]
     fn folder_goes_to_info() {
         assert_eq!(pick(&Probe::read(&std::env::temp_dir())).name(), "info");
+    }
+
+    /// Issue 8864: the shortcut of a text file shows the text, the one of a program or of a folder shows itself.
+    #[cfg(windows)]
+    #[test]
+    fn a_shortcut_to_a_document_shows_the_document() {
+        let dir = std::env::temp_dir().join(format!("rf-look-lnk-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("folder")).unwrap();
+        for name in ["note.txt", "tool.exe", "gone.txt"] {
+            std::fs::write(dir.join(name), "hello").unwrap();
+        }
+        let link = |to: &str| {
+            let l = dir.join(format!("{to} link.lnk"));
+            rf_win::shortcut::create(&l, &dir.join(to)).unwrap();
+            l
+        };
+        let (note, tool, folder, gone) = (link("note.txt"), link("tool.exe"), link("folder"), link("gone.txt"));
+        std::fs::remove_file(dir.join("gone.txt")).unwrap();
+        let shown = Probe::shown(&note);
+        assert_eq!((shown.ext.as_str(), shown.head.as_slice()), ("txt", b"hello".as_slice()));
+        assert_eq!(pick(&shown).name(), pick(&Probe::read(&dir.join("note.txt"))).name());
+        for other in [&tool, &folder, &gone] {
+            assert_eq!(Probe::shown(other).path, *other);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

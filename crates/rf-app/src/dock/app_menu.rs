@@ -96,7 +96,19 @@ struct Made {
     window: WindowId,
 }
 
-/// What the menu was placed from: when it changes under an open menu the menu would be left behind.
+/// The glass coordinate a pop-up hangs from on `edge`: the side facing the desktop.
+fn glass_edge_coord(glass: Rect, edge: rf_win::dock::layout::DockEdge) -> i32 {
+    use rf_win::dock::layout::DockEdge;
+    match edge {
+        DockEdge::Bottom => glass.top,
+        DockEdge::Top => glass.bottom,
+        DockEdge::Right => glass.left,
+        DockEdge::Left => glass.right,
+    }
+}
+
+/// What the menu was placed from: when it changes under an open menu the menu would be left behind. `glass_top` is the glass's
+/// edge-facing coordinate (its top on the bottom edge, its bottom on the top edge, its left on the right edge, its right on the left).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Basis {
     scale: f32,
@@ -157,7 +169,7 @@ fn open_now(req: MenuRequest, started: Instant, cx: &mut App) {
         return;
     };
     let dark = req.glass.borrow().dark();
-    let vertical = host::vertical(cx);
+    let edge = host::dock_edge(cx);
     let anchor_x = req.anchor_x.round() as i32;
     let serial = {
         let was_open = cx.try_global::<MenuHost>().is_some_and(|h| h.open);
@@ -173,7 +185,7 @@ fn open_now(req: MenuRequest, started: Instant, cx: &mut App) {
         p.opened_at = Some(Instant::now());
         p.been_front = false;
         p.mouse_was_down = geo::any_button_down();
-        p.basis = Some(Basis { scale, work, glass_top: if vertical { glass.left } else { glass.top } });
+        p.basis = Some(Basis { scale, work, glass_top: glass_edge_coord(glass, edge) });
         p.anchor_x = anchor_x;
         p.serial
     };
@@ -187,7 +199,12 @@ fn open_now(req: MenuRequest, started: Instant, cx: &mut App) {
             (model::WIDTH, v.height())
         })
         .unwrap_or((model::WIDTH, 160.0));
-    let rect = if vertical { place::beside_icon(anchor_x, glass.left, size, scale, host::size_on(host::active(cx), cx), work) } else { place::above_icon(anchor_x, glass.top, size, scale, host::size_on(host::active(cx), cx), work) };
+    let rect = match edge {
+        rf_win::dock::layout::DockEdge::Bottom => place::above_icon(anchor_x, glass.top, size, scale, host::size_on(host::active(cx), cx), work),
+        rf_win::dock::layout::DockEdge::Top => place::below_icon(anchor_x, glass.bottom, size, scale, host::size_on(host::active(cx), cx), work),
+        rf_win::dock::layout::DockEdge::Right => place::beside_icon(anchor_x, glass.left, size, scale, host::size_on(host::active(cx), cx), work),
+        rf_win::dock::layout::DockEdge::Left => place::beside_icon_right(anchor_x, glass.right, size, scale, host::size_on(host::active(cx), cx), work),
+    };
     host_g(cx).rect = rect;
     // show, bring to the front, then glass (in this order: the engine attaches to a window that is on the screen)
     cx.spawn(async move |cx| {
@@ -246,15 +263,25 @@ fn sections_arrived(serial: u64, sections: Vec<Section>, cx: &mut App) {
     let (handle, hwnd) = (made.handle, made.hwnd);
     let (basis, anchor_x) = (h.basis, h.anchor_x);
     let Some(basis) = basis else { return };
-    // (the room above the dock: a long jump list is cut to what fits, so that the fixed rows at the bottom are never cut off)
-    let room = if host::vertical(cx) { basis.work.height() as f32 / basis.scale } else { place::room_above(basis.glass_top, basis.scale, host::size_on(host::active(cx), cx), basis.work) };
+    // (the room beside the dock: a long jump list is cut to what fits, so that the fixed rows at the bottom are never cut off)
+    let edge = host::dock_edge(cx);
+    let room = match edge {
+        rf_win::dock::layout::DockEdge::Bottom => place::room_above(basis.glass_top, basis.scale, host::size_on(host::active(cx), cx), basis.work),
+        rf_win::dock::layout::DockEdge::Top => place::room_below(basis.glass_top, basis.scale, host::size_on(host::active(cx), cx), basis.work),
+        _ => basis.work.height() as f32 / basis.scale,
+    };
     let Ok(height) = handle.update(cx, |v, _, cx| {
         v.set_sections(sections, room, cx);
         v.height()
     }) else {
         return;
     };
-    let rect = if host::vertical(cx) { place::beside_icon(anchor_x, basis.glass_top, (model::WIDTH, height), basis.scale, host::size_on(host::active(cx), cx), basis.work) } else { place::above_icon(anchor_x, basis.glass_top, (model::WIDTH, height), basis.scale, host::size_on(host::active(cx), cx), basis.work) };
+    let rect = match edge {
+        rf_win::dock::layout::DockEdge::Bottom => place::above_icon(anchor_x, basis.glass_top, (model::WIDTH, height), basis.scale, host::size_on(host::active(cx), cx), basis.work),
+        rf_win::dock::layout::DockEdge::Top => place::below_icon(anchor_x, basis.glass_top, (model::WIDTH, height), basis.scale, host::size_on(host::active(cx), cx), basis.work),
+        rf_win::dock::layout::DockEdge::Right => place::beside_icon(anchor_x, basis.glass_top, (model::WIDTH, height), basis.scale, host::size_on(host::active(cx), cx), basis.work),
+        rf_win::dock::layout::DockEdge::Left => place::beside_icon_right(anchor_x, basis.glass_top, (model::WIDTH, height), basis.scale, host::size_on(host::active(cx), cx), basis.work),
+    };
     if cx.global::<MenuHost>().rect == rect {
         return;
     }
@@ -292,7 +319,7 @@ fn watch_once(serial: u64, cx: &mut App) -> bool {
         close(CloseCause::FullScreen, cx);
         return false;
     }
-    let now = popup_win::anchor_basis(cx).map(|(scale, work, glass)| Basis { scale, work, glass_top: if host::vertical(cx) { glass.left } else { glass.top } });
+    let now = popup_win::anchor_basis(cx).map(|(scale, work, glass)| Basis { scale, work, glass_top: glass_edge_coord(glass, host::dock_edge(cx)) });
     if then.is_some_and(|t| basis_changed(&t, now)) {
         close(CloseCause::LayoutChanged, cx);
         return false;
@@ -359,11 +386,29 @@ pub fn close(cause: CloseCause, cx: &mut App) {
     .detach();
 }
 
+/// Takes "Run as administrator" out for a packaged app Windows cannot start that way (issue 8108). Known from the app's icon as a rule;
+/// when it is not, the row stays this once and the answer is fetched for the next menu.
+fn without_dead_admin_row(mut rows: Vec<Fixed>, launch: Option<&rf_win::dock::model::Launch>, cx: &mut App) -> Vec<Fixed> {
+    use rf_win::dock::startapps;
+    let Some(rf_win::dock::model::Launch::Packaged(aumid)) = launch else { return rows };
+    match startapps::can_run_as_admin_known(aumid) {
+        Some(true) => {}
+        Some(false) => rows.retain(|r| *r != Fixed::RunAsAdmin),
+        None => {
+            let aumid = aumid.clone();
+            cx.background_executor().spawn(async move { startapps::can_run_as_admin(&aumid) }).detach();
+        }
+    }
+    rows
+}
+
 // ---------------------------------------------------------------- the view
 
 /// What the menu is open for.
 struct Active {
     app: DockApp,
+    /// The dock the menu was opened on: "pin to this screen only" means that dock's screen.
+    mon: host::MonId,
     /// The app's windows as seen when the menu opened (handle and process): "close" acts on these only while they are still the same
     /// windows, however long the menu has been open.
     windows: Vec<WinRef>,
@@ -430,10 +475,16 @@ impl MenuView {
         };
         // rustyfiles' Start: the app's pin there too, when Start is ours and the app is in its "All apps" (issue 174)
         let fixed = model::with_start_row(fixed, super::start::dock_pin_state(&app, cx));
+        let is_recent = !app.pinned && windows.is_empty() && super::recent_apps::contains(&app.key);
+        let fixed = model::with_recent_row(fixed, is_recent);
+        // with a dock on every monitor: the pin can be this screen's only (the dock that was clicked is the active one by now)
+        let mon = host::active(cx);
+        let fixed = model::with_screen_row(fixed, host::middle_island_on(mon, cx).and_then(|m| m.read(cx).pin_screen(&app, cx)));
         let fixed = model::with_window_rows(fixed, &monitors);
+        let fixed = without_dead_admin_row(fixed, app.launch.as_ref(), cx);
         // the rows the user took out of the menu, last: the ones above are placed by rows that may be hidden
         let fixed = model::without_hidden(fixed, &cx.global::<crate::settings::Settings>().dock_app_menu_hidden);
-        self.active = Some(Active { app, windows, jump, icon, display_name: None, menu: Menu::new(fixed), sections: Vec::new() });
+        self.active = Some(Active { app, mon, windows, jump, icon, display_name: None, menu: Menu::new(fixed), sections: Vec::new() });
         self.shown = true;
         self.closing = false;
         // (a menu that moves from one icon to another does not ease in again from nothing)
@@ -572,19 +623,27 @@ impl MenuView {
                     });
                 }
             }
-            RowId::Fixed(Fixed::Open) => super::actions::middle_click_app(&a.app),
+            RowId::Fixed(Fixed::Open) => super::actions::middle_click_app(&a.app, super::open_here::wish(a.mon, &a.app, cx)),
             RowId::Fixed(Fixed::RunAsAdmin) => {
-                if let Some(file) = a.app.launch.as_ref().and_then(|l| l.file()).map(|p| p.to_path_buf()) {
-                    // Windows shows its consent prompt: the user asked for it with this row. (A shortcut brings its arguments
-                    // along; a bare program is started without any.)
-                    std::thread::spawn(move || {
-                        if let Err(e) = rf_win::dock::startapps::launch_file_as_admin(&file)
-                            && !rf_win::dock::startapps::is_cancelled(&e)
-                        {
-                            log::warn!("dock: starting as administrator failed: {e:#}");
-                        }
-                    });
-                }
+                // Windows shows its consent prompt: the user asked for it with this row. (A shortcut brings its arguments
+                // along; a bare program is started without any; a packaged app like Notepad goes through its place in
+                // "All apps", issue 8108.)
+                let launch = a.app.launch.clone();
+                std::thread::spawn(move || {
+                    let started = match &launch {
+                        Some(rf_win::dock::Launch::Packaged(id)) => rf_win::dock::startapps::launch_packaged_as_admin(id),
+                        Some(l) => match l.file() {
+                            Some(file) => rf_win::dock::startapps::launch_file_as_admin(file),
+                            None => return,
+                        },
+                        None => return,
+                    };
+                    if let Err(e) = started
+                        && !rf_win::dock::startapps::is_cancelled(&e)
+                    {
+                        log::warn!("dock: starting as administrator failed: {e:#}");
+                    }
+                });
             }
             RowId::Fixed(Fixed::OpenLocation) => {
                 if let Some(file) = a.app.launch.as_ref().and_then(|l| l.file()).map(|p| p.to_path_buf()) {
@@ -598,6 +657,7 @@ impl MenuView {
                     // stays tied to the thread that asked for it, and a thread that ended at once left only "The properties for
                     // this item are not available" in a window titled Desktop (seen with a probe: the same file opened from such a
                     // thread gave that box, from the STA thread its Properties).
+                    super::own_pins::follow_link_icon(file.clone(), cx);
                     rf_win::sta::run(move |_| {
                         if let Err(e) = rf_win::shell::properties(&file) {
                             log::warn!("dock: the properties could not be opened: {e:#}");
@@ -607,8 +667,17 @@ impl MenuView {
             }
             RowId::Fixed(Fixed::Pin) => super::own_pins::set_pinned(a.app.clone(), true, cx),
             RowId::Fixed(Fixed::Unpin) => super::own_pins::set_pinned(a.app.clone(), false, cx),
+            RowId::Fixed(Fixed::PinHere) => {
+                // (a dock that went while the menu was open has no screen to give the pin to)
+                let dock = host::monitor_name_on(a.mon, cx);
+                if a.mon.is_home() || dock.is_some() {
+                    super::own_pins::pin_to_screen(a.app.clone(), dock, cx);
+                }
+            }
+            RowId::Fixed(Fixed::PinEverywhere) => super::own_pins::set_pinned(a.app.clone(), true, cx),
             RowId::Fixed(Fixed::PinStart) => super::start::pin_dock_app(a.app.clone(), true, cx),
             RowId::Fixed(Fixed::UnpinStart) => super::start::pin_dock_app(a.app.clone(), false, cx),
+            RowId::Fixed(Fixed::RemoveRecent) => super::recent_apps::remove(&a.app.key, cx),
             RowId::Fixed(Fixed::MoveToMonitor(number)) => {
                 // (the window used last, as "close window" takes it; moving sends the program messages: never on the UI thread)
                 if let Some(w) = a.windows.first().copied() {
@@ -662,11 +731,7 @@ impl MenuView {
             RowId::Fixed(Fixed::EndTask) => {
                 // The user chose "end task": the app's processes are ended without being asked (off the UI thread; the windows are
                 // checked again there, so a handle that went to another program meanwhile ends nothing).
-                let (windows, name) = (a.windows.clone(), a.app.name.clone());
-                std::thread::spawn(move || {
-                    let (ended, refused) = winops::end_task(&windows);
-                    log::info!("dock: end task for {name:?}: {ended} process(es) ended, {refused} refused");
-                });
+                super::actions::end_task_app(a.windows.clone(), a.app.name.clone());
             }
         }
         self.closing = true;
@@ -737,11 +802,17 @@ impl MenuView {
             (None, Some(g)) => Icon::new(g).size(icon::MD).text_color(text).into_any_element(),
             (None, None) => div().size(px(16.)).into_any_element(),
         };
-        h_flex()
-            .id(match id {
+        rf_ui::a11y::menu_item(
+            h_flex().id(match id {
                 RowId::Entry(s, e) => ElementId::from(("menu-entry", s * 1000 + e)),
                 RowId::Fixed(_) => ElementId::from(SharedString::from(format!("menu-fixed-{id:?}"))),
-            })
+            }),
+            label.clone(),
+            true,
+            None,
+            None,
+            hot,
+        )
             .h(px(model::ROW_H))
             .flex_shrink_0()
             .px(px(10.))
@@ -792,8 +863,11 @@ pub(super) fn fixed_label(f: Fixed, app_name: &str) -> (Option<L>, String) {
         Fixed::FitToScreen => (Some(L::Maximize2), t!("Ekrana sığdır").to_string()),
         Fixed::Pin => (Some(L::Pin), t!("Dock'a sabitle").to_string()),
         Fixed::Unpin => (Some(L::PinOff), t!("Dock'tan kaldır").to_string()),
+        Fixed::PinHere => (Some(L::Pin), t!("Yalnızca bu ekrana sabitle").to_string()),
+        Fixed::PinEverywhere => (Some(L::Pin), t!("Her ekrana sabitle").to_string()),
         Fixed::PinStart => (Some(L::Pin), t!("Başlat'a sabitle").to_string()),
         Fixed::UnpinStart => (Some(L::PinOff), t!("Başlat'tan kaldır").to_string()),
+        Fixed::RemoveRecent => (Some(L::X), t!("Son uygulamalardan kaldır").to_string()),
         Fixed::CloseWindow => (Some(L::X), t!("Pencereyi kapat").to_string()),
         Fixed::CloseAll(n) => (Some(L::X), format!("{} ({n})", t!("Tüm pencereleri kapat"))),
         Fixed::EndTask => (Some(L::CircleSlash), t!("Görevi sonlandır").to_string()),
@@ -847,10 +921,12 @@ impl Render for MenuView {
                     .into_any_element(),
             });
         }
+        let font = host::dock_font(cx);
         div()
             .id("app-menu")
             .relative()
             .size_full()
+            .when_some(font, |d, f| d.font_family(f))
             .bg(fill)
             .text_color(pal.text().hsla())
             .text_size(px(13.))
@@ -914,6 +990,8 @@ mod tests {
     fn the_fixed_rows_read_in_turkish_and_the_count_is_in_brackets() {
         assert_eq!(fixed_label(Fixed::Pin, "x").1, "Dock'a sabitle");
         assert_eq!(fixed_label(Fixed::Unpin, "x").1, "Dock'tan kaldır");
+        assert_eq!(fixed_label(Fixed::PinHere, "x").1, "Yalnızca bu ekrana sabitle");
+        assert_eq!(fixed_label(Fixed::PinEverywhere, "x").1, "Her ekrana sabitle");
         assert_eq!(fixed_label(Fixed::CloseWindow, "x").1, "Pencereyi kapat");
         assert_eq!(fixed_label(Fixed::CloseAll(3), "x").1, "Tüm pencereleri kapat (3)");
         assert_eq!(fixed_label(Fixed::EndTask, "x").1, "Görevi sonlandır");

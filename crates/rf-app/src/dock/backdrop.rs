@@ -225,7 +225,7 @@ impl IslandGlass {
     }
 
     pub fn settled(&self) -> bool {
-        self.opacity_zero || self.machine.settled()
+        self.plain || self.opacity_zero || self.machine.settled()
     }
 
     /// The colours the island paints with at `now_ms`: the system's while the glass is not running, otherwise those that suit what
@@ -275,8 +275,30 @@ impl IslandGlass {
             return changed;
         }
         // a glass that is not running measures nothing: the system's theme decides, as for the fallback fill
-        let luma = if self.attached && !self.machine.fallback() { rf_win::glass::backdrop_luma(self.hwnd) } else { None };
-        let changed = self.tone.feed(luma, now_ms);
+        let changed = self.tone.feed(self.luma(), now_ms);
+        if changed {
+            self.send_tint();
+        }
+        changed
+    }
+
+    /// The brightness behind a running glass, once the engine has measured it.
+    fn luma(&self) -> Option<f32> {
+        if self.attached && !self.machine.fallback() { rf_win::glass::backdrop_luma(self.hwnd) } else { None }
+    }
+
+    /// The tone the island has (`true` is the light glass) and the brightness it goes by, for the islands of one dock to settle on
+    /// their tones together (`tone::shared_tones`). `None` when the backdrop does not decide here: then [`Self::poll_tone`] does.
+    pub fn measured(&self) -> Option<(bool, f32)> {
+        if self.backdrop_dark.is_some() || !adaptive() || self.hidden || self.merged || self.opacity_zero {
+            return None;
+        }
+        self.luma().filter(|l| l.is_finite()).map(|l| (!self.tone.glass_dark(), l))
+    }
+
+    /// Takes the tone the islands settled on. True when the island has to be drawn again.
+    pub fn take_tone(&mut self, light: bool, now_ms: u64) -> bool {
+        let changed = self.tone.set_forced(!light, now_ms);
         if changed {
             self.send_tint();
         }
@@ -360,6 +382,9 @@ impl IslandGlass {
 
     /// One look at the engine. True when the island's picture has to change (its fill appeared or went).
     pub fn tick(&mut self, now_ms: u64) -> bool {
+        if self.plain {
+            return false;
+        }
         let before = self.machine.fallback();
         let engine = if self.attached { rf_win::glass::state(self.hwnd) } else { GlassState::Off };
         // a window we never managed to attach is "off" for the machine, but that is a failure it already knows
@@ -484,6 +509,7 @@ mod tests {
         assert!(g.tone_settled(0));
         assert!(!g.poll_tone(10), "nothing is measured without glass: no change, no redraw");
         assert!(!g.poll_tone(260));
+        assert_eq!(g.measured(), None, "and it has no say in the tone of the others");
         // the user switches the system to the light theme: the look turns over 300 ms
         g.sync(false, 1.0, 1_000);
         assert!(!g.tone_settled(1_100));
@@ -603,5 +629,29 @@ mod tests {
         g.machine = Machine { phase: Phase::Running, retries: 0 };
         assert!(!g.recover_after_wake(10_000));
         assert_eq!(g.machine.phase, Phase::Running);
+    }
+
+    #[test]
+    fn plain_island_is_settled_and_skips_engine_ticks_until_glass_is_re_enabled() {
+        let mut g = IslandGlass::new();
+        g.set_opacity_zero(false);
+        g.set_plain(true);
+        g.start(0, true, 1.0, 0);
+        // Plain mode skips attach(), leaving Machine in Phase::Starting; settled() must still be true so host poll loops idle.
+        assert!(g.settled());
+        assert!(!g.tick(10));
+
+        // Switching back to glass mode becomes unsettled until the glass engine reports Running.
+        g.set_plain(false);
+        assert!(!g.settled());
+
+        // Switching back to plain mode settles again and prevents failed-phase retries from firing while plain.
+        g.machine.attach_failed(0);
+        assert!(!g.settled());
+        g.set_plain(true);
+        assert!(g.settled());
+        assert!(!g.tick(10_000));
+        assert_eq!(g.machine.retries, 0);
+        assert!(matches!(g.machine.phase, Phase::Failed { .. }));
     }
 }

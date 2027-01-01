@@ -9,6 +9,7 @@
 //! | the desktop cover | places its windows again at once (bottom of the z-order without a shell desktop, directly above it with one) and reads the wallpaper by the route that fits: [`super::cover::shell_changed`] |
 //! | the media and volume keys | [`sync_keys`]: a hidden shell-hook window exists only while nobody owns the shell window |
 //! | the work area | [`sync_work_area`]: only with no shell, never beside Explorer; every monitor with a dock gets the monitor less its dock's band, and the islands stand on the screen's bottom edge (`RUSTYFILES_SET_WORKAREA=0` leaves the work area alone) |
+//! | the recent items | [`sync_saved_files`]: files chosen in Windows' own dialogs are noted by the host while Explorer is not the shell |
 //! | minimized windows | [`sync_minimized`]: with no shell window at all, Windows is told to hide minimized windows (`ARW_HIDE`) as a shell does, instead of drawing them as small title bars at the bottom left; put back when the host ends; `RUSTYFILES_KEEP_MINIMIZED=1` leaves it alone |
 //!
 //! COST. With Explorer running and nothing changing this module does nothing at all: no thread, no window, no timer. A change costs one
@@ -84,11 +85,14 @@ pub fn holds_edges() -> bool {
     HOLDS.load(Ordering::Relaxed)
 }
 static MINIMIZED: Mutex<Option<MinimizedKeeper>> = Mutex::new(None);
+/// The watch on the files chosen in Windows' own dialogs, while Explorer is not the shell.
+static SAVED_FILES: Mutex<Option<rf_win::desktop::regnotify::RegWatch>> = Mutex::new(None);
 
 /// The host's start, after its windows exist: brings the parts in line with the mode it started in.
 pub fn start(cx: &mut App) {
     sync_keys(cx);
     sync_minimized();
+    sync_saved_files();
     sync_work_area(cx);
 }
 
@@ -103,6 +107,7 @@ pub fn on_shell_changed(mode: ShellMode, cx: &mut App) {
     super::keylayer::shell_changed(cx);
     sync_keys(cx);
     sync_minimized();
+    sync_saved_files();
     sync_work_area(cx);
 }
 
@@ -133,6 +138,7 @@ pub fn stop(cx: &mut App) {
     let _ = cx;
     let done = run_waiting("rf-live-stop", STOP_WAIT, || {
         *HOOK.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *SAVED_FILES.lock().unwrap_or_else(|p| p.into_inner()) = None;
         // minimized windows: the metrics from before are put back (only while there is still no shell, and only if they are still ours)
         if let Some(line) = minimized_stop(&mut MINIMIZED.lock().unwrap_or_else(|p| p.into_inner()), &SystemShell, &mut SystemMetrics) {
             log::info!("{line}");
@@ -215,6 +221,21 @@ fn sync_minimized() {
     }
 }
 
+/// Without Explorer as the shell, the files chosen in Windows' own Open and Save dialogs are put in the recent items by the host
+/// (`rf_win::saved_files` says why); Explorer does it where it is the shell. On a worker thread: ending the watch joins its thread.
+fn sync_saved_files() {
+    let spawned = std::thread::Builder::new().name("rf-saved-sync".into()).spawn(|| {
+        let want = !rf_win::shell_switch::explorer_is_shell();
+        let mut g = SAVED_FILES.lock().unwrap_or_else(|p| p.into_inner());
+        if want != g.is_some() {
+            *g = want.then(rf_win::saved_files::watch);
+        }
+    });
+    if let Err(e) = spawned {
+        log::warn!("shell host: the recent-items thread did not start: {e}");
+    }
+}
+
 /// The step of [`sync_minimized`] over the keeper in `slot` (made on first use), with the shell look and the metrics given in, so
 /// that it is tested on fakes. The line to log, when something changed.
 fn minimized_sync(slot: &mut Option<MinimizedKeeper>, state: &dyn ShellState, api: &mut dyn MetricsApi) -> Option<&'static str> {
@@ -245,7 +266,7 @@ fn band_thickness(cx: &App) -> Option<i32> {
     let unit = rf_win::dock::size::unit(m.scale(), s.dock_size.factor());
     let side_factor = rf_win::dock::size_live::factor(crate::dock::size_pref::side_permille(s.dock_side_same, s.dock_side_size, s.dock_size));
     let side_unit = rf_win::dock::size::unit(m.scale(), side_factor);
-    Some(crate::dock::size_pref::band_thickness_for(unit, side_unit, s.dock_position == crate::settings::DockPosition::Right, false))
+    Some(crate::dock::size_pref::band_thickness_for(unit, side_unit, s.dock_position.is_vertical(), false))
 }
 
 /// One monitor of [`work_plan`]: its device name, its rectangle, its work area now, and the band its dock keeps (device px).
@@ -332,7 +353,7 @@ fn sync_work_area(cx: &App) {
         // shrunken area (they float inside the band): the home dock's as its own band, the others' by the flag the host reads.
         if let Some(w) = plan.iter().find(|w| w.primary) {
             let m = rf_win::dock::layout::edge_axes(w.monitor, edge);
-            rf_win::dock::system::set_own_band(Some(rf_win::dock::layout::edge_axes(Rect { top: m.bottom - w.band.max(1), ..m }, edge)));
+            rf_win::dock::system::set_own_band(Some(rf_win::dock::layout::edge_axes_back(Rect { top: m.bottom - w.band.max(1), ..m }, edge)));
         }
         HOLDS.store(!plan.is_empty(), Ordering::Relaxed);
         for w in &plan {

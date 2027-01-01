@@ -35,8 +35,9 @@ QUIC (RFC 9000) with TLS 1.3, ALPN `rustyfiles-nearby/1`. Mutual TLS: both sides
 signatures are verified normally; the certificates themselves are not chained to any root. What a certificate is worth is decided by
 its fingerprint (trusted list) or by the user (an offer, a pairing code).
 
-One connection per transfer or pairing. The connecting side opens one bidirectional **control stream** and speaks first. Messages
+One connection per transfer, pairing or speed test. The connecting side opens one bidirectional **control stream** and speaks first. Messages
 on the control stream are **frames**: a 4-byte big-endian length, then that many bytes of UTF-8 JSON (at most 64 MiB).
+For an untrusted peer the first frame (Hello) has a smaller limit of 8 MiB.
 
 ### Hello (client → server, first frame)
 
@@ -47,13 +48,13 @@ on the control stream are **frames**: a 4-byte big-endian length, then that many
     { "path": "App.app/Contents/Frameworks/Lib", "size": 0, "dir": false, "link": "Versions/Current/Lib" } ] } }
 ```
 
-`purpose.kind` is `send` (with `items`) or `pair`. The server closes the connection when `proto` differs or when `id` does not
+`purpose.kind` is `send` (with `items`), `pair` or `speed`. The server closes the connection when `proto` differs or when `id` does not
 match the client certificate.
 
 `items` lists every regular file, every **empty** folder (`dir: true`, `size: 0`) and every symbolic link (`link`: its target as
 it is, no bytes sent). Paths are relative to the offer, parts separated by `/`, in Unicode **NFC**. Optional fields: `mode` (Unix
 permission bits; Windows sends none) and `mtime` (last change, milliseconds since 1970 UTC). Links are sent as links, never
-followed.
+followed. The empty file in which the Mac keeps a folder's own icon (`Icon` and a carriage return) is left out.
 
 A receiver refuses an offer containing a path that is absolute, empty, has an empty part, `.` or `..`, or a control character.
 Any other name is stored as the receiving platform allows: on Windows `<>:"|?*\` become `_`, trailing dots and spaces are dropped,
@@ -65,11 +66,12 @@ and reserved device names (CON, NUL, COM1...) get a leading `_`.
    item `i` the receiver already holds from an earlier, broken transfer (0 for folders). A refusal is `accept: false` with a
    `reason`; the client then reports the transfer as failed.
 2. For each file item, the client opens a **unidirectional stream**: first a frame `{ "index": i, "offset": resume[i] }`, then the
-   file's bytes from `offset` to the end, then it finishes the stream. Several files go at once (the reference sends four).
+   file's bytes from `offset` to the offered `size` (what was added since the offer is not sent), then it finishes the stream. Several files go at once (the reference sends four).
 3. Client → server on the control stream: `Done` `{ "hashes": ["<blake3 hex of the whole file>", ...] }`, one per item, empty for
    folders.
 4. The receiver writes everything at a **staging** path: a top-level file as `<name>.ferrying`, everything inside a top-level
    folder under `<folder>.ferrying/` ("still on its way"). It checks the BLAKE3 of every file; when all match, each top-level item is renamed to its real name.
+   Before that it deletes what an earlier transfer left in the staging folder and this offer does not have.
    Then `Outcome` `{ "ok": true, "error": null }`. A file whose hash does not match is deleted and `ok` is false; the other parts
    stay where they are, so sending the same items again resumes them (`resume` offsets) and sends the damaged file anew.
 

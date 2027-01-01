@@ -26,7 +26,7 @@ pub(crate) fn log(line: &str) {
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 << 10) {
         let _ = std::fs::remove_file(&path);
     }
-    let _ = std::fs::create_dir_all(&dir);
+    // (no folder is made: after an uninstall this DLL may still be asked, and must not bring rustyfiles' folder back)
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let app = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
@@ -189,8 +189,8 @@ mod com {
         folder: Option<String>,
         default_folder: Option<String>,
         file_name: String,
-        /// The app added its own controls: only the real dialog can show them.
-        customized: bool,
+        /// The controls the app added, as the log names them: only the real dialog can show them.
+        customized: Vec<String>,
         sinks: Vec<(u32, IFileDialogEvents)>,
         /// The properties the app gave with SetProperties (a save dialog hands them back).
         properties: Option<IPropertyStore>,
@@ -356,8 +356,27 @@ mod com {
                 app: exe_name(),
                 folder_label: String::new(),
                 folder_from_app: Some(folder_from_app),
+                not_recent: st.options.0 & FOS_DONTADDTORECENT.0 != 0,
             }
         }
+    }
+
+    /// The file a shortcut points at. `None`: not a shortcut, or none to a file that is there (one to a folder, a web page, a program
+    /// Windows installs on first use).
+    fn link_target(path: &str) -> Option<String> {
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ};
+        if !std::path::Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+            return None;
+        }
+        let file: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+        let mut target = [0u16; 1024];
+        unsafe {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+            link.cast::<IPersistFile>().ok()?.Load(PCWSTR(file.as_ptr()), STGM_READ).ok()?;
+            link.GetPath(&mut target, std::ptr::null_mut(), 0).ok()?;
+        }
+        let len = target.iter().position(|&c| c == 0)?;
+        Some(String::from_utf16_lossy(&target[..len])).filter(|t| std::path::Path::new(t).is_file())
     }
 
     /// A folder and a file that every Windows has, for asking an app what its OK button says for each.
@@ -419,8 +438,9 @@ mod com {
             }
             let _shown = Shown(&self.st);
             let off = std::env::var_os("RUSTYFILES_DIALOG_OFF").is_some();
-            if off || self.st.borrow().customized {
-                crate::log(&format!("show: Windows' dialog (customized={})", self.st.borrow().customized));
+            let controls = self.st.borrow().customized.join(", ");
+            if off || !controls.is_empty() {
+                crate::log(&format!("show: Windows' dialog (the program's own controls: {controls})"));
                 return unsafe { self.real.Show(Some(owner)) };
             }
             let folder_label = self.folder_label();
@@ -470,7 +490,7 @@ mod com {
                     let _ = SetForegroundWindow(owner);
                 }
             }
-            let Some(resp) = answer else {
+            let Some(mut resp) = answer else {
                 // rustyfiles couldn't help: Windows' dialog, set up as the app asked
                 crate::log(&format!("show: no answer from rustyfiles ({:?}), Windows' dialog", req.mode));
                 return unsafe { self.real.Show(Some(owner)) };
@@ -494,9 +514,19 @@ mod com {
                 _ => {}
             }
             crate::log(&format!("show: {:?} picked {} item(s), {} event sink(s)", req.mode, resp.paths.len(), self.st.borrow().sinks.len()));
+            // A shortcut stands for the file it points at, as in Windows' dialog, unless the app asked for the shortcut itself. Windows'
+            // "Open with" started the picked .lnk as a program: "This app can't run on your PC" (issue 8250).
+            if req.mode == Mode::Open && self.st.borrow().options.0 & FOS_NODEREFERENCELINKS.0 == 0 {
+                for p in resp.paths.iter_mut() {
+                    if let Some(target) = link_target(p) {
+                        *p = target;
+                    }
+                }
+            }
             {
                 let mut st = self.st.borrow_mut();
-                st.type_index = resp.filter_index.max(1);
+                // (an app that set no file types gets 0, as from Windows' dialog: Flutter reads 1 as the first entry of its empty list, issue 5705)
+                st.type_index = if st.filters.is_empty() { 0 } else { resp.filter_index.max(1) };
                 st.file_name = std::path::Path::new(&resp.paths[0]).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 st.result = Some(resp.paths.clone());
             }
@@ -707,7 +737,15 @@ mod com {
         }
         fn GetResult(&self) -> Result<IShellItem> {
             trace("GetResult");
-            if let Some(first) = self.first_picked() {
+            // WHY (issue 5943: an MFC app read only the first of many picked files). Windows says GetResult fails when many
+            // items were chosen and the app must read them with GetResults. An app that trusts that answer takes a success
+            // here as one file and never asks for the rest.
+            if let Some(picked) = self.picked() {
+                if picked.len() != 1 {
+                    crate::log(&format!("GetResult -> FAILED ({} items picked)", picked.len()));
+                    return Err(E_FAIL.into());
+                }
+                let first = picked.into_iter().next().unwrap();
                 let r = item_for(&first);
                 // whether the app gets a file system item (what print drivers check)
                 let fs = r.as_ref().ok().and_then(|i| unsafe { i.GetAttributes(windows::Win32::System::SystemServices::SFGAO_FILESYSTEM) }.ok()).is_some_and(|a| a.0 & windows::Win32::System::SystemServices::SFGAO_FILESYSTEM.0 != 0);
@@ -877,11 +915,21 @@ mod com {
         }
     }
 
-    /// Every control the app adds marks the dialog as one only Windows' own can show.
+    /// One of the app's own controls for the log: the call and the text on it (never what an edit box or a line of text holds: that
+    /// can be the user's own).
+    fn control(call: &str, label: &PCWSTR) -> String {
+        // SAFETY: the app's own NUL-terminated text, valid for the call it passed it with
+        let label = if label.is_null() { String::new() } else { unsafe { label.to_string() }.unwrap_or_default() };
+        format!("{call} {label:?}")
+    }
+
+    /// Every control the app adds marks the dialog as one only Windows' own can show, and is named in the log: which control it is
+    /// decides whether the rustyfiles picker could do without it (issue 6241, Edge's upload dialog).
     macro_rules! custom {
         ($self:ident, $mark:expr, $call:expr) => {{
-            if $mark {
-                $self.st.borrow_mut().customized = true;
+            let mark: Option<String> = $mark;
+            if let Some(control) = mark {
+                $self.st.borrow_mut().customized.push(control);
             }
             let c: IFileDialogCustomize = $self.real.cast()?;
             #[allow(unused_unsafe)]
@@ -893,85 +941,85 @@ mod com {
 
     impl IFileDialogCustomize_Impl for Dialog_Impl {
         fn EnableOpenDropDown(&self, id: u32) -> Result<()> {
-            custom!(self, true, |c: IFileDialogCustomize| c.EnableOpenDropDown(id))
+            custom!(self, Some("EnableOpenDropDown".into()), |c: IFileDialogCustomize| c.EnableOpenDropDown(id))
         }
         fn AddMenu(&self, id: u32, label: &PCWSTR) -> Result<()> {
-            custom!(self, true, |c: IFileDialogCustomize| c.AddMenu(id, *label))
+            custom!(self, Some(control("AddMenu", label)), |c: IFileDialogCustomize| c.AddMenu(id, *label))
         }
         fn AddPushButton(&self, id: u32, label: &PCWSTR) -> Result<()> {
-            custom!(self, true, |c: IFileDialogCustomize| c.AddPushButton(id, *label))
+            custom!(self, Some(control("AddPushButton", label)), |c: IFileDialogCustomize| c.AddPushButton(id, *label))
         }
         fn AddComboBox(&self, id: u32) -> Result<()> {
-            custom!(self, true, |c: IFileDialogCustomize| c.AddComboBox(id))
+            custom!(self, Some("AddComboBox".into()), |c: IFileDialogCustomize| c.AddComboBox(id))
         }
         fn AddRadioButtonList(&self, id: u32) -> Result<()> {
-            custom!(self, true, |c: IFileDialogCustomize| c.AddRadioButtonList(id))
+            custom!(self, Some("AddRadioButtonList".into()), |c: IFileDialogCustomize| c.AddRadioButtonList(id))
         }
         fn AddCheckButton(&self, id: u32, label: &PCWSTR, checked: WBOOL) -> Result<()> {
-            custom!(self, true, |c: IFileDialogCustomize| c.AddCheckButton(id, *label, checked.as_bool()))
+            custom!(self, Some(control("AddCheckButton", label)), |c: IFileDialogCustomize| c.AddCheckButton(id, *label, checked.as_bool()))
         }
         fn AddEditBox(&self, id: u32, text: &PCWSTR) -> Result<()> {
-            custom!(self, true, |c: IFileDialogCustomize| c.AddEditBox(id, *text))
+            custom!(self, Some("AddEditBox".into()), |c: IFileDialogCustomize| c.AddEditBox(id, *text))
         }
         fn AddSeparator(&self, id: u32) -> Result<()> {
-            custom!(self, true, |c: IFileDialogCustomize| c.AddSeparator(id))
+            custom!(self, Some("AddSeparator".into()), |c: IFileDialogCustomize| c.AddSeparator(id))
         }
         fn AddText(&self, id: u32, text: &PCWSTR) -> Result<()> {
-            custom!(self, true, |c: IFileDialogCustomize| c.AddText(id, *text))
+            custom!(self, Some("AddText".into()), |c: IFileDialogCustomize| c.AddText(id, *text))
         }
         fn SetControlLabel(&self, id: u32, label: &PCWSTR) -> Result<()> {
-            custom!(self, false, |c: IFileDialogCustomize| c.SetControlLabel(id, *label))
+            custom!(self, None, |c: IFileDialogCustomize| c.SetControlLabel(id, *label))
         }
         fn GetControlState(&self, id: u32) -> Result<CDCONTROLSTATEF> {
-            custom!(self, false, |c: IFileDialogCustomize| c.GetControlState(id))
+            custom!(self, None, |c: IFileDialogCustomize| c.GetControlState(id))
         }
         fn SetControlState(&self, id: u32, state: CDCONTROLSTATEF) -> Result<()> {
-            custom!(self, false, |c: IFileDialogCustomize| c.SetControlState(id, state))
+            custom!(self, None, |c: IFileDialogCustomize| c.SetControlState(id, state))
         }
         fn GetEditBoxText(&self, id: u32) -> Result<*mut u16> {
-            custom!(self, false, |c: IFileDialogCustomize| c.GetEditBoxText(id))
+            custom!(self, None, |c: IFileDialogCustomize| c.GetEditBoxText(id))
         }
         fn SetEditBoxText(&self, id: u32, text: &PCWSTR) -> Result<()> {
-            custom!(self, false, |c: IFileDialogCustomize| c.SetEditBoxText(id, *text))
+            custom!(self, None, |c: IFileDialogCustomize| c.SetEditBoxText(id, *text))
         }
         fn GetCheckButtonState(&self, id: u32) -> Result<WBOOL> {
-            custom!(self, false, |c: IFileDialogCustomize| c.GetCheckButtonState(id))
+            custom!(self, None, |c: IFileDialogCustomize| c.GetCheckButtonState(id))
         }
         fn SetCheckButtonState(&self, id: u32, checked: WBOOL) -> Result<()> {
-            custom!(self, false, |c: IFileDialogCustomize| c.SetCheckButtonState(id, checked.as_bool()))
+            custom!(self, None, |c: IFileDialogCustomize| c.SetCheckButtonState(id, checked.as_bool()))
         }
         fn AddControlItem(&self, id: u32, item: u32, label: &PCWSTR) -> Result<()> {
-            custom!(self, false, |c: IFileDialogCustomize| c.AddControlItem(id, item, *label))
+            custom!(self, None, |c: IFileDialogCustomize| c.AddControlItem(id, item, *label))
         }
         fn RemoveControlItem(&self, id: u32, item: u32) -> Result<()> {
-            custom!(self, false, |c: IFileDialogCustomize| c.RemoveControlItem(id, item))
+            custom!(self, None, |c: IFileDialogCustomize| c.RemoveControlItem(id, item))
         }
         fn RemoveAllControlItems(&self, id: u32) -> Result<()> {
-            custom!(self, false, |c: IFileDialogCustomize| c.RemoveAllControlItems(id))
+            custom!(self, None, |c: IFileDialogCustomize| c.RemoveAllControlItems(id))
         }
         fn GetControlItemState(&self, id: u32, item: u32) -> Result<CDCONTROLSTATEF> {
-            custom!(self, false, |c: IFileDialogCustomize| c.GetControlItemState(id, item))
+            custom!(self, None, |c: IFileDialogCustomize| c.GetControlItemState(id, item))
         }
         fn SetControlItemState(&self, id: u32, item: u32, state: CDCONTROLSTATEF) -> Result<()> {
-            custom!(self, false, |c: IFileDialogCustomize| c.SetControlItemState(id, item, state))
+            custom!(self, None, |c: IFileDialogCustomize| c.SetControlItemState(id, item, state))
         }
         fn GetSelectedControlItem(&self, id: u32) -> Result<u32> {
-            custom!(self, false, |c: IFileDialogCustomize| c.GetSelectedControlItem(id))
+            custom!(self, None, |c: IFileDialogCustomize| c.GetSelectedControlItem(id))
         }
         fn SetSelectedControlItem(&self, id: u32, item: u32) -> Result<()> {
-            custom!(self, false, |c: IFileDialogCustomize| c.SetSelectedControlItem(id, item))
+            custom!(self, None, |c: IFileDialogCustomize| c.SetSelectedControlItem(id, item))
         }
         fn StartVisualGroup(&self, id: u32, label: &PCWSTR) -> Result<()> {
-            custom!(self, true, |c: IFileDialogCustomize| c.StartVisualGroup(id, *label))
+            custom!(self, Some(control("StartVisualGroup", label)), |c: IFileDialogCustomize| c.StartVisualGroup(id, *label))
         }
         fn EndVisualGroup(&self) -> Result<()> {
-            custom!(self, false, |c: IFileDialogCustomize| c.EndVisualGroup())
+            custom!(self, None, |c: IFileDialogCustomize| c.EndVisualGroup())
         }
         fn MakeProminent(&self, id: u32) -> Result<()> {
-            custom!(self, false, |c: IFileDialogCustomize| c.MakeProminent(id))
+            custom!(self, None, |c: IFileDialogCustomize| c.MakeProminent(id))
         }
         fn SetControlItemText(&self, id: u32, item: u32, label: &PCWSTR) -> Result<()> {
-            custom!(self, false, |c: IFileDialogCustomize| c.SetControlItemText(id, item, *label))
+            custom!(self, None, |c: IFileDialogCustomize| c.SetControlItemText(id, item, *label))
         }
     }
 
@@ -1214,6 +1262,54 @@ mod com {
             let _ = unsafe { dialog.cast::<IOleWindow>().unwrap().GetWindow() };
         }
 
+        /// Issue 8250: "Open with" got the shortcut where it wanted the program.
+        #[test]
+        fn a_picked_shortcut_is_the_file_it_points_at_unless_the_app_wants_the_shortcut() {
+            use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            let dir = std::env::temp_dir().join(format!("rf-dialog-lnk-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let dir = dir.canonicalize().map(|p| std::path::PathBuf::from(p.to_string_lossy().trim_start_matches(r"\\?\"))).unwrap();
+            let (file, gone) = (dir.join("program.exe"), dir.join("gone.exe"));
+            std::fs::write(&file, b"x").unwrap();
+            let link_to = |name: &str, to: &std::path::Path| {
+                let at = dir.join(name);
+                let wide = |p: &std::path::Path| p.to_string_lossy().encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+                unsafe {
+                    let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+                    link.SetPath(PCWSTR(wide(to).as_ptr())).unwrap();
+                    link.cast::<IPersistFile>().unwrap().Save(PCWSTR(wide(&at).as_ptr()), true).unwrap();
+                }
+                at.to_string_lossy().into_owned()
+            };
+            let (good, folder, broken) = (link_to("Good.lnk", &file), link_to("Folder.lnk", &dir), link_to("Broken.lnk", &gone));
+            let file = file.to_string_lossy().into_owned();
+            let pick = |save: bool, paths: &str, options: Option<FILEOPENDIALOGOPTIONS>| unsafe {
+                let dialog: IFileDialog = if save {
+                    let d: IFileSaveDialog = Dialog::new(true).unwrap().into();
+                    d.cast().unwrap()
+                } else {
+                    let d: IFileOpenDialog = Dialog::new(false).unwrap().into();
+                    d.cast().unwrap()
+                };
+                if let Some(o) = options {
+                    dialog.SetOptions(o).unwrap();
+                }
+                CANNED.with(|c| *c.borrow_mut() = Some(crate::proto::Response { ok: true, paths: vec![paths.to_string()], filter_index: 1, windows: false }));
+                dialog.Show(None).unwrap();
+                item_path(&dialog.GetResult().unwrap()).unwrap()
+            };
+            assert_eq!(pick(false, &good, None), file);
+            assert_eq!(pick(false, &good, Some(FOS_NODEREFERENCELINKS)), good, "the app wants the shortcut");
+            assert_eq!(pick(false, &file, None), file);
+            assert_eq!(pick(false, &folder, None), folder, "not a file");
+            assert_eq!(pick(false, &broken, None), broken, "its file is gone");
+            assert_eq!(pick(true, &good, None), good, "a save goes where the user said");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
         /// A Qt 6 app's sink: it keeps the folder only from OnFolderChanging, and reads it in OnFileOk (issue 1107).
         #[implement(IFileDialogEvents)]
         struct QtLike {
@@ -1280,6 +1376,32 @@ mod com {
             let _ = std::fs::remove_dir_all(&dir);
         }
 
+        /// Issue 5943: GetResult fails when many files are picked so an app that trusts Windows reads them all with
+        /// GetResults. One picked file still comes back from GetResult.
+        #[test]
+        fn get_result_fails_when_many_files_are_picked() {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            let temp = std::env::temp_dir();
+            let temp = temp.canonicalize().map(|p| std::path::PathBuf::from(p.to_string_lossy().trim_start_matches(r"\\?\"))).unwrap_or(temp);
+            let dir = temp.join(format!("rf-dialog-many-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let paths: Vec<String> = ["one.dwg", "two.dwg"].iter().map(|name| dir.join(name).to_string_lossy().into_owned()).collect();
+            for path in &paths {
+                std::fs::write(path, b"x").unwrap();
+            }
+            for count in [1, 2] {
+                let dialog: IFileOpenDialog = Dialog::new(false).unwrap().into();
+                CANNED.with(|c| *c.borrow_mut() = Some(crate::proto::Response { ok: true, paths: paths[..count].to_vec(), filter_index: 1, windows: false }));
+                unsafe { dialog.Show(None).unwrap() };
+                let one = unsafe { dialog.cast::<IFileDialog>().unwrap().GetResult() };
+                assert_eq!(one.is_ok(), count == 1, "picked: {count}");
+                assert_eq!(unsafe { dialog.GetResults().unwrap().GetCount().unwrap() }, count as u32, "picked: {count}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
         /// Issue 4300: an app that takes a folder too (the JetBrains runtime) is never told a folder
         /// change before the picker. After that one it takes a cancelled dialog for use the folder
         /// that was open. A plain app is still told, as Firefox needs it (issue 116).
@@ -1321,6 +1443,28 @@ mod com {
             }
         }
 
+        /// Issue 5705 (Reqable, a Flutter app): Windows' dialog answers type 0 after a pick when the app set no file types, and the
+        /// app takes 1 for the first entry of a list that is empty.
+        #[test]
+        fn a_pick_without_file_types_has_type_zero() {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            let types = [COMDLG_FILTERSPEC { pszName: w!("Text"), pszSpec: w!("*.txt") }, COMDLG_FILTERSPEC { pszName: w!("All"), pszSpec: w!("*.*") }];
+            let picked = std::env::temp_dir().join("export.har").to_string_lossy().into_owned();
+            for (types, answered, expected) in [(&types[..0], 1, 0), (&types[..], 0, 1), (&types[..], 2, 2)] {
+                let dialog: IFileSaveDialog = Dialog::new(true).unwrap().into();
+                CANNED.with(|c| *c.borrow_mut() = Some(crate::proto::Response { ok: true, paths: vec![picked.clone()], filter_index: answered, windows: false }));
+                unsafe {
+                    if !types.is_empty() {
+                        dialog.SetFileTypes(types).unwrap();
+                    }
+                    dialog.Show(None).unwrap();
+                    assert_eq!(dialog.GetFileTypeIndex().unwrap(), expected, "{} types, {answered} answered", types.len());
+                }
+            }
+        }
+
         #[test]
         fn a_cancelled_pick_tells_no_folder_change_to_an_app_that_takes_a_folder() {
             unsafe {
@@ -1356,24 +1500,28 @@ mod com {
         }
     }
 
-    /// Apps that get Windows' own dialog object, untouched (not wrapped), whatever they do with it.
-    /// * PickerHost.exe shows the dialog for packaged apps' FileSavePicker / FileOpenPicker (Snipping Tool's Save as). It drives
-    ///   Windows' dialog through a private interface ({9EA5491C-89C8-4BEF-93D3-7F665FB82A33}) we can't pass on, and fails the pick
-    ///   without it.
-    /// * SLDWORKS.exe: SolidWorks' "Save as PDF" failed with the wrapper in between, although Windows' dialog itself was shown (it adds
-    ///   its own controls) (issue 163: "Corrupts the ability of my CAD software from being able to save a drawing as a pdf").
-    /// * WindowsTerminal.exe: Terminal crashed a few seconds after its icon picker opened rustyfiles' window (issue 1162: Windows 11
-    ///   24H2 26100.9711, Terminal 1.25; "Application Error" in Windows.UI.Xaml.dll, exception 0xC000027B, a stowed exception of
-    ///   XAML's, while our window was up and the app's thread waited in Show). The same calls made by a plain program here pick and
-    ///   return normally, so it is something of Terminal's XAML while its UI thread pumps inside our Show. Until that is found, Terminal
-    ///   keeps Windows' dialog.
-    /// * dia.exe: Dia from the Store showed no dialog at all on an upload button while the wrapper was in between (issue 2979). Edge
-    ///   on the same PC opened rustyfiles fine. The reporter put dia.exe on the Windows dialog list by hand and uploads worked again.
-    ///   Until the wrapper works inside Dia it keeps the Windows dialog.
-    /// * reaper.exe: REAPER closed with no crash log on Ctrl+S in a new project while the dialog was on (1.3.0-beta.1, Windows 11 24H2
-    ///   26100.9711, Discord "Reaper crash when this setting is on", 2026-12-16), and saved normally with the dialog off. REAPER is not
-    ///   here to find where it fails, so until then it keeps the Windows dialog.
-    const UNTOUCHED: [&str; 5] = ["PickerHost.exe", "SLDWORKS.exe", "WindowsTerminal.exe", "dia.exe", "reaper.exe"];
+    // Apps that get Windows' own dialog object, untouched (not wrapped), whatever they do with it.
+    // * PickerHost.exe shows the dialog for packaged apps' FileSavePicker / FileOpenPicker (Snipping Tool's Save as). It drives
+    //   Windows' dialog through a private interface ({9EA5491C-89C8-4BEF-93D3-7F665FB82A33}) we can't pass on, and fails the pick
+    //   without it.
+    // * SLDWORKS.exe: SolidWorks' "Save as PDF" failed with the wrapper in between, although Windows' dialog itself was shown (it adds
+    //   its own controls) (issue 163: "Corrupts the ability of my CAD software from being able to save a drawing as a pdf").
+    // * WindowsTerminal.exe: Terminal crashed a few seconds after its icon picker opened rustyfiles' window (issue 1162: Windows 11
+    //   24H2 26100.9711, Terminal 1.25; "Application Error" in Windows.UI.Xaml.dll, exception 0xC000027B, a stowed exception of
+    //   XAML's, while our window was up and the app's thread waited in Show). The same calls made by a plain program here pick and
+    //   return normally, so it is something of Terminal's XAML while its UI thread pumps inside our Show. Until that is found, Terminal
+    //   keeps Windows' dialog.
+    // * dia.exe: Dia from the Store showed no dialog at all on an upload button while the wrapper was in between (issue 2979). Edge
+    //   on the same PC opened rustyfiles fine. The reporter put dia.exe on the Windows dialog list by hand and uploads worked again.
+    //   Until the wrapper works inside Dia it keeps the Windows dialog.
+    // * reaper.exe: REAPER closed with no crash log on Ctrl+S in a new project while the dialog was on (1.3.0-beta.1, Windows 11 24H2
+    //   26100.9711, Discord "Reaper crash when this setting is on", 2026-12-16), and saved normally with the dialog off. REAPER is not
+    //   here to find where it fails, so until then it keeps the Windows dialog.
+    // * firefox.exe: with the wrapper in between, Firefox's file picker fails before it asks: the upload button and Save Image As
+    //   show Firefox's own "The Windows file dialog could not be opened" bar and the rustyfiles picker never appears (issues 2724
+    //   and 2809, rustyfiles 1.2.2; dragging the file from rustyfiles works). Firefox picked fine on a PC here, and no dialog.log
+    //   from a failing one has said which step stops yet. Until it does, Firefox keeps the Windows dialog.
+    // (the list is proto::BUILT_IN_WINDOWS_APPS: Settings shows it and can switch one off, issue 3325)
 
     /// Modules other programs put into every app that hook Windows' dialog object: where one is loaded, the app gets Windows' own
     /// class straight from comdlg32.dll (not even our factory), so the object it hooks is the one it expects.
@@ -1423,18 +1571,16 @@ mod com {
             if outer.is_some() {
                 return Err(CLASS_E_NOAGGREGATION.into());
             }
-            // some apps need Windows' own dialog object (see UNTOUCHED), and the user may have chosen it for others (issue 371)
+            // some apps need Windows' own dialog object (see BUILT_IN_WINDOWS_APPS), and the user may have chosen it for others (issue 371)
             let exe = exe_name();
             let listed = || {
-                crate::proto::windows_apps_path().and_then(|p| std::fs::read_to_string(p).ok()).is_some_and(|t| crate::proto::windows_app_listed(&t, &exe))
+                let text = crate::proto::windows_apps_path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+                crate::proto::keeps_windows_dialog(&text, &exe)
             };
             let env_bypass = || crate::env_bypass_enabled(std::env::var("RUSTYFILES_WINDOWS_DIALOG").ok().as_deref());
-            if let Some(app) = UNTOUCHED
-                .iter()
-                .copied()
-                .find(|a| exe.eq_ignore_ascii_case(a))
-                .or_else(|| env_bypass().then_some("RUSTYFILES_WINDOWS_DIALOG"))
-                .or_else(|| listed().then_some("listed by the user"))
+            if let Some(app) = env_bypass()
+                .then_some("RUSTYFILES_WINDOWS_DIALOG")
+                .or_else(|| listed().then_some("built in or listed by the user"))
             {
                 crate::log(&format!("create: {app}, Windows' dialog"));
                 let real = real_dialog(if self.save { &FileSaveDialog } else { &FileOpenDialog })?;

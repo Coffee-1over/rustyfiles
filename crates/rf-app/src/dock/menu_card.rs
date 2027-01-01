@@ -15,7 +15,7 @@ use rf_win::dock::appmenu::{self as model, Fixed, Hideable};
 
 use super::app_menu::fixed_label;
 use crate::settings::{self, Settings};
-use crate::settings_view::{card_body, shell};
+use crate::settings_view::{card_body, note_choices, shell};
 use crate::t;
 use crate::theme::Palette;
 
@@ -48,8 +48,8 @@ pub(crate) fn card(p: &Palette, s: &Settings, live: bool) -> Div {
     let (accent, border, hover, pressed, secondary) = (p.accent, p.border, p.hover, p.pressed, p.text_secondary);
     let chips = Hideable::ALL.into_iter().map(|row| {
         let shown = !s.dock_app_menu_hidden.iter().any(|h| h == row.key());
-        h_flex()
-            .id(SharedString::from(format!("dock-menu-row-{}", row.key())))
+        let label = name(row);
+        rf_ui::a11y::checkbox(h_flex().id(SharedString::from(format!("dock-menu-row-{}", row.key()))), label.clone(), shown)
             .h(px(28.))
             .px_2p5()
             .gap_1p5()
@@ -61,13 +61,14 @@ pub(crate) fn card(p: &Palette, s: &Settings, live: bool) -> Div {
             .text_sm()
             .when(!shown, |d| d.text_color(secondary))
             .child(Icon::new(if shown { L::Check } else { L::EyeOff }).size(icon::SM))
-            .child(name(row))
+            .child(label)
             .when(live, |d| {
                 d.cursor_pointer()
                     .hover(move |d| d.bg(pressed))
                     .on_click(move |_, _, cx| settings::update(cx, move |s| s.dock_app_menu_hidden = model::with_hidden(&s.dock_app_menu_hidden, row, shown)))
             })
     });
+    note_choices(Hideable::ALL.map(name));
     let inner = v_flex()
         .child(card_body(p, L::ListChecks, title().into(), Some(desc().into()), None))
         .child(h_flex().pl(px(50.)).pr_4().pb_3().flex_wrap().gap_2().children(chips));

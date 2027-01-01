@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::{StreamExt as _, channel::mpsc};
 use gpui::*;
@@ -10,7 +10,7 @@ use rf_win::inputlang::search as keyboard;
 use rf_win::cliphist::{caret, paste};
 use rf_win::dock::panel;
 use rf_win::shellhost::input_panel::{self, View};
-use rf_win::winkey::{EmojiKey, Shared};
+use rf_win::winkey::{EmojiEdit, EmojiKey, Shared};
 
 use super::data;
 use super::grid::{Grid, Layout};
@@ -64,6 +64,8 @@ fn current(generation: u64, cx: &App) -> bool {
 fn valid(s: &Session, cx: &App) -> bool {
     let enabled = match s.origin {
         View::Emoji => keylayer::emoji_enabled(cx) && s.shared.emoji_on(),
+        // a session never opens for voice typing: Windows is asked for it instead (issue 8314)
+        View::Dictation => false,
         View::Clipboard => clip_panel::status(cx) == clip_panel::Status::Ready,
     };
     enabled && s.language == rf_i18n::active().code() && !s.shared.standing_down()
@@ -76,7 +78,7 @@ enum Press { Close, Switch, Open, Windows }
 
 fn press(tab: Option<Tab>, view: View, ours: bool) -> Press {
     if !ours { Press::Windows }
-    else if tab == Some(Tab::shortcut(view)) { Press::Close }
+    else if tab.is_some() && tab == Tab::shortcut(view) { Press::Close }
     else if tab.is_some() { Press::Switch }
     else { Press::Open }
 }
@@ -103,7 +105,7 @@ pub(crate) fn toggle(view: View, ours: bool, shared: Arc<Shared>, cx: &mut App) 
             if s.shown.is_some() && valid(s, cx) {
                 // Win+V can beat the names and the IME probe. Keep the same
                 // window and list until it is safe to take the first letter.
-                if tab == Tab::Emoji && !s.emoji_ready {
+                if tab == Some(Tab::Emoji) && !s.emoji_ready {
                     let handle = cx.global::<Popup>().handle;
                     if handle.update(cx, |v, _, _| v.loading()).unwrap_or(false) {
                         cx.global_mut::<Session>().waiting_for_emoji = true;
@@ -112,7 +114,7 @@ pub(crate) fn toggle(view: View, ours: bool, shared: Arc<Shared>, cx: &mut App) 
                 }
                 let handle = cx.global::<Popup>().handle;
                 cx.global_mut::<Session>().origin = view;
-                if handle.update(cx, |v, _, cx| v.select(tab, false, cx)).unwrap_or(false) {
+                if let Some(tab) = tab && handle.update(cx, |v, _, cx| v.select(tab, false, cx)).unwrap_or(false) {
                     return;
                 }
             }
@@ -130,9 +132,10 @@ pub(crate) fn toggle(view: View, ours: bool, shared: Arc<Shared>, cx: &mut App) 
     let target = rf_win::window::foreground();
     let (input, mut keys) = mpsc::channel(rf_win::winkey::queue::CAPACITY);
     cx.set_global(Session { generation, target, shared, shown: None, input, pending_edits: 0,
-        origin: view, tab, route: next_route(), emoji_ready: false, waiting_for_emoji: false, language: rf_i18n::active().code() });
+        // (a view with no tab of ours is asked of Windows above and never opens a session)
+        origin: view, tab: tab.unwrap_or(Tab::Emoji), route: next_route(), emoji_ready: false, waiting_for_emoji: false, language: rf_i18n::active().code() });
     if target == 0 {
-        fallback(generation, target, cx);
+        fallback("no window in front", generation, target, cx);
         return;
     }
     let names = data::load(cx);
@@ -141,15 +144,22 @@ pub(crate) fn toggle(view: View, ours: bool, shared: Arc<Shared>, cx: &mut App) 
     let keyboard = cx.background_executor().spawn(async move { keyboard::layout(target) });
     cx.spawn(async move |cx| {
         let Some(layout) = placement.await else {
-            cx.update(|cx| fallback(generation, target, cx));
+            cx.update(|cx| fallback("no place on the screen for it", generation, target, cx));
             return;
         };
         // History can open with an active IME, missing names or a slow drive.
-        if view == View::Clipboard && !cx.update(|cx| open(layout, None, generation, target, cx)) {
+        if view == View::Clipboard && !cx.update(|cx| open(layout, None, "its window did not open", generation, target, cx)) {
             return;
         }
         let index = names.await;
         let keyboard = keyboard.await;
+        let missing = if index.is_none() {
+            "the list of emojis could not be read"
+        } else if keyboard.is_none() {
+            "an input method is on, or the window in front changed"
+        } else {
+            "no emoji can be drawn, or its window did not open"
+        };
         let executor = cx.background_executor().clone();
         let ready = cx.background_executor().spawn(async move {
             let index = index?;
@@ -166,7 +176,7 @@ pub(crate) fn toggle(view: View, ours: bool, shared: Arc<Shared>, cx: &mut App) 
         cx.update(|cx| {
             if !current(generation, cx) { return; }
             if view == View::Emoji {
-                open(layout, ready, generation, target, cx);
+                open(layout, ready, missing, generation, target, cx);
             } else {
                 let waiting = cx.global::<Session>().waiting_for_emoji;
                 let available = ready.is_some();
@@ -214,7 +224,7 @@ pub(crate) fn toggle(view: View, ours: bool, shared: Arc<Shared>, cx: &mut App) 
     }).detach();
 }
 
-fn open(layout: Layout, ready: Option<Ready>, generation: u64, target: isize, cx: &mut App) -> bool {
+fn open(layout: Layout, ready: Option<Ready>, why: &str, generation: u64, target: isize, cx: &mut App) -> bool {
     if !current(generation, cx) { return false; }
     if target != rf_win::window::foreground() {
         cancel(cx);
@@ -224,7 +234,7 @@ fn open(layout: Layout, ready: Option<Ready>, generation: u64, target: isize, cx
         && show(layout, ready, generation, cx) {
         return true;
     }
-    fallback(generation, target, cx);
+    fallback(why, generation, target, cx);
     false
 }
 
@@ -244,9 +254,11 @@ pub(super) fn switch(generation: u64, tab: Tab, keyboard: bool, cx: &mut App) ->
     true
 }
 
-fn fallback(generation: u64, target: isize, cx: &mut App) {
+/// Our panel cannot open: Windows' own is asked for. The log says why, because without Explorer Windows' panel may not show either.
+fn fallback(why: &str, generation: u64, target: isize, cx: &mut App) {
     if !current(generation, cx) { return; }
     let s = cx.remove_global::<Session>();
+    log::warn!("{}: our panel cannot open ({why}); asking Windows for its own", s.origin.shortcut());
     windows(s.origin, generation, target, s.shared, cx);
 }
 
@@ -339,8 +351,16 @@ fn show(layout: Layout, ready: Option<Ready>, generation: u64, cx: &mut App) -> 
                 if !current(generation, cx) {
                     return false;
                 }
+                let button_down = panel::any_button_down();
+                // Keep the panel open while dragging a text selection past the popup edge (issue 5981).
+                let dragging = handle.update(cx, |v, _, cx| {
+                    if !button_down && v.dragging() {
+                        v.end_drag(cx);
+                    }
+                    v.dragging()
+                }).unwrap_or(false);
                 let s = cx.global::<Session>();
-                let outside = panel::any_button_down() && panel::cursor().is_some_and(|(x, y)| !layout.rect.contains(x, y));
+                let outside = !dragging && button_down && panel::cursor().is_some_and(|(x, y)| !layout.rect.contains(x, y));
                 if outside || !valid(s, cx) || !rf_win::cliphist::panel_visible(hwnd) {
                     cancel(cx);
                     return false;
@@ -426,7 +446,8 @@ pub(super) fn dismiss(generation: u64, cx: &mut App) {
 }
 
 fn edits(key: EmojiKey) -> bool {
-    matches!(key, EmojiKey::Text { .. } | EmojiKey::Backspace)
+    matches!(key, EmojiKey::Text { .. } | EmojiKey::Backspace
+        | EmojiKey::Edit(EmojiEdit::Cut | EmojiEdit::Paste | EmojiEdit::WordBackspace | EmojiEdit::Delete | EmojiEdit::WordDelete))
 }
 
 pub(crate) fn key(key: EmojiKey, session: u16, cx: &mut App) {
@@ -452,6 +473,94 @@ pub(super) enum Choice {
     Clipboard(u64),
 }
 
+/// Delay between consecutive queued pastes so the target app finishes reading the clipboard from the previous Ctrl+V
+/// before we overwrite it with the next emoji (issue 5761).
+const PASTE_SETTLE: Duration = Duration::from_millis(50);
+
+struct PasteJob {
+    generation: u64,
+    layout: Layout,
+    target: isize,
+    owner: isize,
+    choice: Choice,
+    history: Option<History>,
+}
+
+struct PasteQueue(mpsc::UnboundedSender<PasteJob>);
+
+impl Global for PasteQueue {}
+
+/// Keep the panel open only for text picks (Emoji, Kaomoji, Symbols) when the setting is on (issue 5761).
+/// Clipboard history picks always close the panel, matching Windows' panel.
+fn should_dismiss_after_choice(stay_open: bool, choice: &Choice) -> bool {
+    !stay_open || !matches!(choice, Choice::Text(..))
+}
+
+/// Serializes pastes on one ordered queue so rapid Enter presses or clicks while the panel stays open never overlap
+/// `Own::expecting` or overwrite the clipboard before the target app processes the previous Ctrl+V (issue 5761).
+fn paste_queue(cx: &mut App) -> mpsc::UnboundedSender<PasteJob> {
+    if let Some(q) = cx.try_global::<PasteQueue>() {
+        return q.0.clone();
+    }
+    let (tx, mut rx) = mpsc::unbounded::<PasteJob>();
+    cx.set_global(PasteQueue(tx.clone()));
+    cx.spawn(async move |cx| {
+        let mut last_paste: Option<Instant> = None;
+        let mut refused_generation: Option<u64> = None;
+        while let Some(job) = rx.next().await {
+            if refused_generation == Some(job.generation) {
+                continue;
+            }
+            if let Some(prev) = last_paste
+                && let Some(wait) = PASTE_SETTLE.checked_sub(prev.elapsed())
+            {
+                cx.background_executor().timer(wait).await;
+                if refused_generation == Some(job.generation) {
+                    continue;
+                }
+            }
+            let task = cx.update(|cx| match job.choice {
+                Choice::Clipboard(id) => clip_panel::paste_entry(id, job.target, cx),
+                Choice::Text(text, id) => {
+                    let listener = clip_panel::listener(cx);
+                    let (target, owner, history) = (job.target, job.owner, job.history);
+                    Some(cx.background_executor().spawn(async move {
+                        paste::paste_text_with(text, target, owner, listener.as_deref(), || {
+                            if let Some(id) = id && let Some(history) = history { history.pick(id); }
+                        })
+                    }))
+                }
+            });
+            let Some(task) = task else { continue };
+            let result = task.await;
+            last_paste = Some(Instant::now());
+            if let Some(note) = clip_panel::note_for(result) {
+                refused_generation = Some(job.generation);
+                cx.update(|cx| show_paste_note(job.generation, job.layout, note, cx));
+            }
+        }
+    }).detach();
+    tx
+}
+
+fn show_paste_note(generation: u64, layout: Layout, note: &'static str, cx: &mut App) {
+    if GENERATION.load(Ordering::Acquire) != generation { return; }
+    // Reuse the same non-activating window. Retire the open session or closing animation first.
+    cancel(cx);
+    let generation = GENERATION.load(Ordering::Acquire);
+    let Some((handle, hwnd)) = window_for(layout, cx) else { return };
+    let mut rect = layout.rect;
+    rect.bottom = rect.top + (72. * layout.scale).round() as i32;
+    if !panel::show_at(hwnd, rect) { return; }
+    let _ = handle.update(cx, |v, window, cx| v.note(note, hwnd, window, cx));
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(Duration::from_secs(3)).await;
+        cx.update(|cx| {
+            if GENERATION.load(Ordering::Acquire) == generation { hide(cx); }
+        });
+    }).detach();
+}
+
 pub(super) fn choose(generation: u64, tab: Tab, choice: Choice, cx: &mut App) {
     if !current(generation, cx) { return; }
     let s = cx.global::<Session>();
@@ -462,48 +571,17 @@ pub(super) fn choose(generation: u64, tab: Tab, choice: Choice, cx: &mut App) {
         return;
     }
     let (target, owner) = (s.target, cx.global::<Popup>().hwnd);
-    dismiss(generation, cx);
-    let job = match choice {
-        Choice::Clipboard(id) => {
-            let Some(job) = clip_panel::paste_entry(id, target, cx) else { return };
-            job
-        }
-        Choice::Text(text, id) => {
-            let listener = clip_panel::listener(cx);
-            let history = cx.global::<History>().clone();
-            cx.background_executor().spawn(async move {
-                paste::paste_text_with(text, target, owner, listener.as_deref(), || {
-                    if let Some(id) = id { history.pick(id); }
-                })
-            })
-        }
-    };
-    cx.spawn(async move |cx| {
-        let result = job.await;
-        let Some(note) = clip_panel::note_for(result) else { return };
-        cx.update(|cx| {
-            if GENERATION.load(Ordering::Acquire) != generation { return; }
-            // Reuse the same non-activating window. Retire the closing animation first.
-            cancel(cx);
-            let generation = GENERATION.load(Ordering::Acquire);
-            let Some((handle, hwnd)) = window_for(layout, cx) else { return };
-            let mut rect = layout.rect;
-            rect.bottom = rect.top + (72. * layout.scale).round() as i32;
-            if !panel::show_at(hwnd, rect) { return; }
-            let _ = handle.update(cx, |v, window, cx| v.note(note, hwnd, window, cx));
-            cx.spawn(async move |cx| {
-                cx.background_executor().timer(Duration::from_secs(3)).await;
-                cx.update(|cx| {
-                    if GENERATION.load(Ordering::Acquire) == generation { hide(cx); }
-                });
-            }).detach();
-        });
-    }).detach();
+    let stay_open = cx.global::<Settings>().emoji_panel_stay_open;
+    if should_dismiss_after_choice(stay_open, &choice) {
+        dismiss(generation, cx);
+    }
+    let history = matches!(choice, Choice::Text(..)).then(|| cx.global::<History>().clone());
+    let _ = paste_queue(cx).unbounded_send(PasteJob { generation, layout, target, owner, choice, history });
 }
 
 pub(super) fn settings(generation: u64, cx: &mut App) {
     if current(generation, cx) && cx.global::<Session>().tab == Tab::Clipboard {
-        let page = if clip_panel::status(cx) == clip_panel::Status::Unavailable { "shell/dockleft" } else { "input/shortcuts" };
+        let page = if clip_panel::status(cx) == clip_panel::Status::Unavailable { "dock/start" } else { "input/shortcuts" };
         cancel(cx);
         crate::dock::actions::run_rustyfiles(vec![format!("--settings={page}")]);
     }
@@ -511,7 +589,28 @@ pub(super) fn settings(generation: u64, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{request_windows, token, press, Press, Tab, View};
+    use super::{Choice, Press, Tab, View, press, request_windows, should_dismiss_after_choice, token};
+
+    #[test]
+    fn text_picks_stay_open_only_when_enabled_and_clipboard_always_closes() {
+        let emoji = Choice::Text("😀".into(), Some(1));
+        let symbol = Choice::Text("→".into(), None);
+        let clip = Choice::Clipboard(42);
+        assert!(should_dismiss_after_choice(false, &emoji));
+        assert!(should_dismiss_after_choice(false, &symbol));
+        assert!(should_dismiss_after_choice(false, &clip));
+        assert!(!should_dismiss_after_choice(true, &emoji));
+        assert!(!should_dismiss_after_choice(true, &symbol));
+        assert!(should_dismiss_after_choice(true, &clip));
+    }
+
+    #[test]
+    fn voice_typing_is_always_asked_of_windows() {
+        // issue 8314: Win+H has no panel of ours, open or shut
+        assert_eq!(press(None, View::Dictation, false), Press::Windows);
+        assert_eq!(press(Some(Tab::Emoji), View::Dictation, false), Press::Windows);
+        assert_eq!(press(Some(Tab::Clipboard), View::Dictation, false), Press::Windows);
+    }
 
     #[test]
     fn shortcuts_toggle_the_visible_tab_only_when_owned() {

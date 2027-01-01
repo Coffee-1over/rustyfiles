@@ -21,6 +21,7 @@ gpui::actions!(
         SelectFirst,
         SelectLast,
         SelectAll,
+        SelectSameType,
         ExtendNext,
         ExtendPrev,
         ExtendFirst,
@@ -33,6 +34,9 @@ gpui::actions!(
         CloseTab,
         NextTab,
         PrevTab,
+        /// The tabs in the order they were last used (issue 5967). No keys of their own: Ctrl+Tab keeps the order of the strip.
+        NextRecentTab,
+        PrevRecentTab,
         ReopenClosedTab,
         SelectTab1,
         SelectTab2,
@@ -46,6 +50,8 @@ gpui::actions!(
         FocusAddress,
         FocusSearch,
         ToggleHidden,
+        ToggleFileExtensions,
+        ToggleThumbnails,
         OpenTerminal,
         /// The selected files in the chosen text editor (Settings › Developer tools; Notepad when none), F4 as in Total Commander.
         EditFiles,
@@ -115,6 +121,7 @@ gpui::actions!(
         InvertSelection,
         ToggleSelection,
         ToggleShelf,
+        ToggleBookmarksBar,
         ToggleFullscreen,
         ToggleAlwaysOnTop,
         ToggleCompactOverlay,
@@ -125,6 +132,10 @@ gpui::actions!(
         ToggleToolbar,
         Redo,
         DuplicateTab,
+        RenameTab,
+        ToggleTabPin,
+        MoveTabToNewWindow,
+        CloseDuplicateTabs,
         CloseOtherTabs,
         CopyPathQuoted,
         OpenInIde,
@@ -136,6 +147,11 @@ gpui::actions!(
         SplitPaneSideBySide,
         SplitPaneStacked,
         CloseActivePane,
+        /// The folder of the pane in use in the other pane too (issue 2881).
+        ShowInOtherPane,
+        /// The selected folder (or browsable archive) in the other pane; a tab with one pane is split for it. It has no key until
+        /// one is given to it in Settings › Shortcuts.
+        OpenSelectedInOtherPane,
         OpenInNewWindow,
         /// The selected folder (or browsable archive) in a new tab, as the context menu's row does (issue 5113).
         OpenSelectedInNewTab,
@@ -158,6 +174,8 @@ gpui::actions!(
 );
 
 pub const FOLDER_CTX: &str = "FolderView";
+/// Where a key the user gives to "Select the same type" works: not in a text field.
+const SAME_TYPE_CTX: &str = "FolderView && !Input";
 /// The folder tree's key context. Tab is bound in it (to [`LeaveTree`]) because rf-ui binds Tab at the window's
 /// root to "focus the next tab stop": a binding is matched before any key listener is asked, so the tree's own key handler never
 /// saw Tab, and the keyboard stayed in the tree (issue 38: "TAB seems to be buggy, mine is not going anywhere"). A binding in a
@@ -168,6 +186,16 @@ pub const TREE_CTX: &str = "FolderTree";
 pub const DIALOG_CTX: &str = "Dialog";
 /// The Open / Save window's name box: Tab and Shift+Tab there (for the same reason).
 pub const PICK_NAME_CTX: &str = "PickName";
+/// A slider with the keyboard. Settings stands in the file list's place and so in its context, whose shortcuts have the arrows, Home, End
+/// and Page Up / Down: a shortcut runs before any key listener is asked, so the slider's own never saw them and no key moved it.
+pub const SLIDER_CTX: &str = "Slider";
+
+/// The keys a slider takes (`settings_view::slider_key_in`), kept from the shortcuts around it.
+fn slider_bindings() -> impl Iterator<Item = KeyBinding> {
+    ["left", "right", "up", "down", "home", "end", "pageup", "pagedown", "shift-left", "shift-right", "shift-up", "shift-down"]
+        .into_iter()
+        .map(|keys| KeyBinding::new(keys, NoAction, Some(SLIDER_CTX)))
+}
 
 /// Where our own bindings (the built-in ones and the user's) lie in the app's list of bindings: [`rebind`] takes exactly these
 /// out before it binds anew, leaving rf-ui and the desktop's bindings in place.
@@ -205,18 +233,24 @@ pub fn rebind(cx: &mut App) {
     cx.set_global(Bound(start..end));
 }
 
+/// Whether this process has bound the file manager's shortcuts ([`rebind`] ran at startup).
+pub(crate) fn is_bound(cx: &App) -> bool {
+    cx.has_global::<Bound>()
+}
+
 /// User overrides from settings.toml `[keybindings]`. Invalid entries are logged and skipped.
 fn bind_user(cx: &mut App) {
     let map = cx.global::<crate::settings::Settings>().keybindings.clone();
     let mut bindings = Vec::new();
-    for (keys, action) in map {
+    // (in the order recorded: of two commands on the same keys the one bound last runs, the most recently recorded, issue 5006)
+    for (keys, action) in map.pairs() {
         // a command whose shortcut was taken away: no key (its built-in keys are left out by `bind_defaults`)
-        if crate::keymap_editor::is_cleared(&keys) {
+        if crate::keymap_editor::is_cleared(keys) {
             continue;
         }
-        let name = if action.contains("::") { action.clone() } else { format!("rustyfiles::{action}") };
+        let name = if action.contains("::") { action.to_string() } else { format!("rustyfiles::{action}") };
         match cx.build_action(&name, None) {
-            Ok(a) => match user_binding(&keys, a, cx) {
+            Ok(a) => match user_binding(keys, a, cx) {
                 Ok(b) => bindings.push(b),
                 Err(e) => log::warn!("keybinding {keys:?}: {e}"),
             },
@@ -233,15 +267,15 @@ fn bind_user(cx: &mut App) {
 /// matched before the text box is asked, and the box has no binding of its own for a letter, so the shortcut took every F typed.
 pub(crate) fn user_binding(keys: &str, action: Box<dyn Action>, cx: &App) -> Result<KeyBinding, InvalidKeystrokeError> {
     // ("Input" is the context for every text box; a rule with `!` is false when it is anywhere on the focus path)
-    let outside_text = if types_text(keys) { KeyBindingContextPredicate::parse("!Input").ok().map(std::rc::Rc::new) } else { None };
+    // (Backspace and Delete alone belong to the text box as well: it passes them on when there is nothing to delete)
+    let outside_text = if action.name() == SelectSameType.name() { KeyBindingContextPredicate::parse(SAME_TYPE_CTX).ok().map(std::rc::Rc::new) } else if types_text(keys) || deletes(keys) { KeyBindingContextPredicate::parse("!Input").ok().map(std::rc::Rc::new) } else { None };
     KeyBinding::load(keys, action, outside_text, false, None, cx)
 }
 
-/// Whether pressing these keys types a character into a text box: a single key that is a letter, a digit, a sign or the space bar,
-/// with no Ctrl, Alt or Windows key held (Shift only makes another character). Pure.
+/// Whether the first key types a character: a letter, digit, sign or space, with at most Shift held.
+/// Even the first key of a sequence like "g g" would make the text box wait for the next one (issue 6325).
 pub(crate) fn types_text(keys: &str) -> bool {
-    let mut strokes = keys.split_whitespace();
-    let (Some(stroke), None) = (strokes.next(), strokes.next()) else { return false };
+    let Some(stroke) = keys.split_whitespace().next() else { return false };
     // ("ctrl--" and "-" end with the minus key itself)
     let (mods, key) = if stroke == "-" {
         ("", "-")
@@ -260,8 +294,27 @@ pub(crate) fn types_text(keys: &str) -> bool {
 /// A shortcut set or reset in Settings binds everything anew ([`rebind`]), so this holds at once.
 fn bind_defaults(cx: &mut App, bindings: impl IntoIterator<Item = KeyBinding>) {
     let custom: std::collections::HashSet<String> =
-        cx.global::<crate::settings::Settings>().keybindings.values().map(|a| short_name(a).to_string()).collect();
-    cx.bind_keys(without_customized(bindings, &custom));
+        cx.global::<crate::settings::Settings>().keybindings.pairs().map(|(_, a)| short_name(a).to_string()).collect();
+    let own = own_deleting_keys(cx);
+    let bindings = without_customized(bindings, &custom);
+    cx.bind_keys(bindings.into_iter().filter(|b| !matches!(b.keystrokes(), [k] if !k.modifiers().modified() && own.iter().any(|o| o == k.key()))));
+}
+
+/// Whether the keys are Backspace or Delete alone.
+fn deletes(keys: &str) -> bool {
+    matches!(keys, "backspace" | "delete")
+}
+
+/// Of the user's own shortcuts, those that are Backspace or Delete alone. The built-in commands on them (back, Move to Recycle Bin)
+/// are bound in the file list's own context, which is nearer than the user's everywhere, so there they would run instead
+/// (issue 6080): they are left out.
+fn own_deleting_keys(cx: &App) -> Vec<String> {
+    cx.global::<crate::settings::Settings>().keybindings.pairs().map(|(keys, _)| keys).filter(|k| deletes(k)).map(str::to_string).collect()
+}
+
+/// Whether the user gave Backspace alone to a command: it then goes neither back nor to the folder above.
+pub(crate) fn backspace_is_taken(s: &crate::settings::Settings) -> bool {
+    s.keybindings.pairs().any(|(keys, _)| keys == "backspace")
 }
 
 /// "rustyfiles::DuplicateItems" → "DuplicateItems" (settings.toml may hold either).
@@ -329,6 +382,37 @@ impl ParentBackspace {
     }
 }
 
+/// Whether the key is Enter with AltGr, as Windows sends it: Ctrl+Alt+Enter with the right Alt.
+#[cfg(any(windows, test))]
+fn is_altgr_enter(key: &Keystroke, altgr: impl FnOnce() -> bool) -> bool {
+    let m = &key.modifiers;
+    key.key == "enter" && m.control && m.alt && !m.shift && !m.platform && altgr()
+}
+
+/// AltGr+Enter in the file list is Alt+Enter, not Ctrl+Alt+Enter (issue 4572): on a layout with an AltGr key, the right Alt opened
+/// the folder in a new window where Alt+Enter shows Properties. Keys the user gave a command themselves stay that command's.
+/// Installed before the shortcut recorder, so that keys being recorded are still seen as recorded.
+#[cfg(windows)]
+pub fn altgr_enter(cx: &mut App) {
+    cx.intercept_keystrokes(|ev, window, cx| {
+        let in_list = ev.context_stack.last().is_some_and(|c| c.contains(FOLDER_CTX));
+        if !in_list || !is_altgr_enter(&ev.keystroke, rf_win::inputlang::altgr_held) || crate::keymap_editor::capturing(cx).is_some() {
+            return;
+        }
+        if cx.global::<crate::settings::Settings>().keybindings.pairs().any(|(keys, _)| keys == "ctrl-alt-enter") {
+            return;
+        }
+        cx.stop_propagation();
+        let mut key = ev.keystroke.clone();
+        key.modifiers.control = false;
+        // (once this key is done with)
+        window.defer(cx, move |window, cx| {
+            window.dispatch_keystroke(key, cx);
+        });
+    })
+    .detach();
+}
+
 /// History navigation shortcuts: Alt+Left/Right plus hardware browser Back/Forward keys
 /// (`VK_BROWSER_BACK` / `VK_BROWSER_FORWARD` on Windows, `XF86Back` / `XF86Forward` on Linux),
 /// which older mice and multimedia keyboards send instead of `XBUTTON1` / `XBUTTON2` (issue 4578).
@@ -344,6 +428,12 @@ fn nav_bindings() -> [KeyBinding; 4] {
 fn bind(cx: &mut App) {
     let f = Some(FOLDER_CTX);
     bind_defaults(cx, [KeyBinding::new("tab", LeaveTree, Some(TREE_CTX))]);
+    // Paste in the folder tree too: a click there takes the keyboard and opens the folder, and the file
+    // list binding below never reaches the tree, so the paste keys did nothing until F6 (issue 7149).
+    bind_defaults(cx, [
+        KeyBinding::new("ctrl-v", PasteItems, Some(TREE_CTX)),
+        KeyBinding::new("shift-insert", PasteItems, Some(TREE_CTX)),
+    ]);
     // Tab and Shift+Tab walk the window's panes: the address bar, the folder tree, the file list (issue 38: "TAB does not work
     // anywhere"), and in the Open / Save dialog the name box after the list, as in Windows' own dialog. In the list's own
     // context, nearer than the root's Tab; the tree's Shift+Tab goes up to the window's handler.
@@ -355,6 +445,7 @@ fn bind(cx: &mut App) {
         KeyBinding::new("shift-tab", FocusPrevPane, Some(PICK_NAME_CTX)),
     ]);
     bind_defaults(cx, [KeyBinding::new("tab", DialogNext, Some(DIALOG_CTX)), KeyBinding::new("shift-tab", DialogPrev, Some(DIALOG_CTX))]);
+    bind_defaults(cx, slider_bindings());
     bind_defaults(cx, nav_bindings());
     bind_defaults(cx, [
         KeyBinding::new("alt-up", GoUp, None),
@@ -502,21 +593,14 @@ fn bind_layout_shifted(cx: &mut App) {
     let mut forms = Vec::new();
     for (vk, action) in wanted {
         let Some(ch) = rf_win::keys::shifted_char(vk) else { continue };
-        // AZERTY: Shift+& gives "1"; binding ctrl-1 would steal a plain ctrl+digit shortcut
-        if ch.chars().any(|c| c.is_alphanumeric()) {
-            continue;
-        }
-        // Turkish Q: Shift+4 is "+" — Ctrl++ stays zoom
-        if matches!(ch.as_str(), "+" | "-" | "=") {
-            continue;
-        }
-        let keys = format!("ctrl-{ch}");
-        match KeyBinding::load(&keys, action(), None, false, None, cx) {
-            Ok(b) => {
-                bindings.push(b);
-                forms.push(keys);
+        for keys in shifted_forms_for(&ch) {
+            match KeyBinding::load(&keys, action(), None, false, None, cx) {
+                Ok(b) => {
+                    bindings.push(b);
+                    forms.push(keys);
+                }
+                Err(e) => log::debug!("layout binding {keys:?}: {e}"),
             }
-            Err(e) => log::debug!("layout binding {keys:?}: {e}"),
         }
     }
     // (one line a layout: a report of "Ctrl+Shift+2 does nothing" can be read against it)
@@ -526,6 +610,24 @@ fn bind_layout_shifted(cx: &mut App) {
         log::info!(target: "rustyfiles::start", "shortcuts: Ctrl+Shift+1..6 and the terminal's keys arrive as [{forms}] on this keyboard layout");
     }
     bind_defaults(cx, bindings);
+}
+
+/// The `ctrl-...` binding keys for a shifted character from [`rf_win::keys::shifted_char`].
+///
+/// ASCII letters and digits are skipped (on AZERTY Shift+& gives `1`, which would steal `ctrl-1`).
+/// Non-ASCII letters (such as Russian/Ukrainian `ё` on `VK_OEM_3`) are kept: GPUI's Windows backend
+/// reports `ToUnicode` output without lowercasing it, so `Ctrl+Shift+VK_OEM_3` arrives as `ctrl-Ё`
+/// while `shifted_char` returns lowercase `ё`. Bind both so it matches either case.
+fn shifted_forms_for(ch: &str) -> Vec<String> {
+    if ch.is_empty() || ch.chars().any(|c| c.is_ascii_alphanumeric()) || matches!(ch, "+" | "-" | "=") {
+        return Vec::new();
+    }
+    let mut forms = vec![format!("ctrl-{ch}")];
+    let upper = ch.to_uppercase();
+    if upper != ch {
+        forms.push(format!("ctrl-{upper}"));
+    }
+    forms
 }
 
 /// Whether `key` (the name GPUI gives a top-row digit key pressed with Ctrl on this layout) should get its own Ctrl+1..9 binding: not
@@ -576,6 +678,19 @@ mod tests {
     use gpui::{Action, KeyBinding, Keymap, Keystroke, OperatingSystem};
 
     #[test]
+    fn non_ascii_shifted_keys_keep_both_cases_while_ascii_alnum_is_skipped() {
+        assert_eq!(super::shifted_forms_for("~"), ["ctrl-~"]);
+        assert_eq!(super::shifted_forms_for("₴"), ["ctrl-₴"]);
+        assert_eq!(super::shifted_forms_for("ё"), ["ctrl-ё", "ctrl-Ё"]);
+        assert!(super::shifted_forms_for("1").is_empty(), "AZERTY Shift+& must not steal ctrl-1");
+        assert!(super::shifted_forms_for("a").is_empty(), "ASCII letters must not steal ctrl-letter");
+        assert!(super::shifted_forms_for("+").is_empty(), "Ctrl++ stays zoom");
+        assert!(super::shifted_forms_for("-").is_empty(), "Ctrl+- stays zoom");
+        assert!(super::shifted_forms_for("=").is_empty(), "Ctrl+= stays zoom");
+        assert!(super::shifted_forms_for("").is_empty());
+    }
+
+    #[test]
     fn only_layout_digit_forms_that_take_nothing_else_are_bound() {
         // French AZERTY's top row: & é " ' ( - è _ ç
         for k in ["&", "é", "\"", "'", "(", "è", "_", "ç"] {
@@ -601,6 +716,37 @@ mod tests {
         assert!(super::Bound(1..5).remaining(&map).is_none());
     }
 
+    /// The list's shortcuts are all around a slider in Settings; its keys must reach it, and only its keys.
+    #[test]
+    fn a_slider_keeps_its_keys_from_the_lists_shortcuts() {
+        use super::{SLIDER_CTX, SelectAll, SelectRight, slider_bindings};
+        let list = [KeyBinding::new("right", SelectRight, Some(FOLDER_CTX)), KeyBinding::new("ctrl-a", SelectAll, Some(FOLDER_CTX))];
+        // (whichever of the two is bound first)
+        for map in [Keymap::new(list.iter().cloned().chain(slider_bindings()).collect()), Keymap::new(slider_bindings().chain(list.iter().cloned()).collect())] {
+            let runs = |keys: &str, contexts: &[&str]| {
+                let contexts: Vec<_> = contexts.iter().map(|c| gpui::KeyContext::parse(c).unwrap()).collect();
+                !map.bindings_for_input(&[key(keys)], &contexts).0.is_empty()
+            };
+            assert!(runs("right", &[FOLDER_CTX]) && !runs("right", &[FOLDER_CTX, SLIDER_CTX]));
+            assert!(runs("ctrl-a", &[FOLDER_CTX, SLIDER_CTX]));
+        }
+    }
+
+    #[test]
+    fn a_key_given_to_select_the_same_type_works_in_the_file_list_only() {
+        use super::{SelectSameType, SAME_TYPE_CTX};
+        // (it has no key of its own: Ctrl+S is "save" everywhere else)
+        let map = Keymap::new(vec![KeyBinding::new("ctrl-s", SelectSameType, Some(SAME_TYPE_CTX))]);
+        let runs = |contexts: &[&str]| {
+            let contexts: Vec<_> = contexts.iter().map(|c| gpui::KeyContext::parse(c).unwrap()).collect();
+            !map.bindings_for_input(&[key("ctrl-s")], &contexts).0.is_empty()
+        };
+        assert!(runs(&[FOLDER_CTX]));
+        assert!(!runs(&["Workspace"]));
+        assert!(!runs(&[FOLDER_CTX, "Input"]));
+        assert_eq!(SelectSameType.name(), "rustyfiles::SelectSameType");
+    }
+
     #[test]
     fn saved_shortcuts_keep_their_action_names() {
         assert_eq!(NewTab.name(), "rustyfiles::NewTab");
@@ -610,6 +756,15 @@ mod tests {
 
     fn key(keys: &str) -> Keystroke {
         Keystroke::parse_with_os(keys, OperatingSystem::Windows).unwrap()
+    }
+
+    #[test]
+    fn only_enter_with_altgr_is_taken_for_alt_enter() {
+        assert!(super::is_altgr_enter(&key("ctrl-alt-enter"), || true));
+        assert!(!super::is_altgr_enter(&key("ctrl-alt-enter"), || false), "left Ctrl + left Alt opens a new window");
+        for other in ["enter", "alt-enter", "ctrl-enter", "ctrl-alt-shift-enter", "ctrl-alt-win-enter", "ctrl-alt-d"] {
+            assert!(!super::is_altgr_enter(&key(other), || true), "{other}");
+        }
     }
 
     #[test]
@@ -717,11 +872,19 @@ mod tests {
     #[test]
     fn a_shortcut_that_types_a_character_is_known_from_one_that_does_not() {
         // (issue 1031: F as the shortcut for a new folder)
-        for keys in ["f", "F", "shift-f", "1", "-", "shift--", "/", "space", "shift-space", "ğ"] {
+        for keys in ["f", "F", "shift-f", "1", "-", "shift--", "/", "space", "shift-space", "ğ", "g g", "shift-f ctrl-n", "space g"] {
             assert!(types_text(keys), "{keys}");
         }
-        for keys in ["ctrl-f", "alt-f", "ctrl-shift-n", "win-e", "ctrl--", "f2", "f12", "delete", "enter", "shift-f10", "ctrl-k ctrl-f", "g g", "back", "forward", ""] {
+        for keys in ["ctrl-f", "alt-f", "ctrl-shift-n", "win-e", "ctrl--", "f2", "f12", "delete", "enter", "shift-f10", "ctrl-k ctrl-f", "ctrl-k g", "f2 g", "back", "forward", ""] {
             assert!(!types_text(keys), "{keys}");
+        }
+    }
+
+    #[test]
+    fn only_backspace_and_delete_alone_are_kept_for_text_boxes() {
+        assert!(super::deletes("backspace") && super::deletes("delete"));
+        for keys in ["ctrl-backspace", "shift-delete", "f2", ""] {
+            assert!(!super::deletes(keys), "{keys}");
         }
     }
 

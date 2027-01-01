@@ -6,6 +6,7 @@
 //! [`plan`] turns the result into a swap-safe sequence of renames.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use regex::RegexBuilder;
 
@@ -45,6 +46,8 @@ pub enum Mode {
     Pattern { pattern: String, start: i64, step: i64 },
     Case(CaseKind),
     PrefixSuffix { prefix: String, suffix: String },
+    /// A name typed for each item, in the items' order; `None` for one that stays (issue 7318).
+    Names(Vec<Option<String>>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,13 +55,20 @@ pub struct RenameSpec {
     pub mode: Mode,
     /// Apply the mode to the whole name (including the extension) instead of the stem only.
     pub include_ext: bool,
-    /// Names of sibling entries that are NOT part of the batch (collision check, case-insensitive).
-    pub existing: Vec<String>,
+    /// Lowercase names of sibling entries that are NOT part of the batch (collision check,
+    /// case-insensitive). Built once where the siblings are read ([`RenameSpec::existing_set`])
+    /// and shared, so a recompute on every keystroke neither clones nor re-lowercases them.
+    pub existing: Arc<HashSet<String>>,
 }
 
 impl RenameSpec {
     pub fn new(mode: Mode) -> Self {
-        Self { mode, include_ext: false, existing: Vec::new() }
+        Self { mode, include_ext: false, existing: Arc::default() }
+    }
+
+    /// The sibling names of [`RenameSpec::existing`], lowercased for the collision check.
+    pub fn existing_set(names: impl IntoIterator<Item = impl AsRef<str>>) -> Arc<HashSet<String>> {
+        Arc::new(names.into_iter().map(|n| n.as_ref().to_lowercase()).collect())
     }
 }
 
@@ -102,6 +112,27 @@ pub fn split_ext(name: &str, is_dir: bool) -> (&str, &str) {
         Some(i) if i > 0 => (&name[..i], &name[i..]),
         _ => (name, ""),
     }
+}
+
+/// The first of "name (2).ext", "name (3).ext" ... that `taken` does not know, for a rename to a name that another item has. A
+/// folder's number comes at its end, and a long name is shortened so that the number fits. `None` when they are all taken.
+pub fn free_name(name: &str, is_dir: bool, taken: impl Fn(&str) -> bool) -> Option<String> {
+    let (stem, ext) = split_ext(name, is_dir);
+    (2..10_000u32).find_map(|n| {
+        let tail = format!(" ({n}){ext}");
+        if tail.encode_utf16().count() > 255 {
+            return None;
+        }
+        let mut room = 255usize.saturating_sub(tail.encode_utf16().count());
+        let fits = |c: &char| {
+            let left = room.checked_sub(c.len_utf16());
+            room = left.unwrap_or(0);
+            left.is_some()
+        };
+        let short: String = stem.chars().take_while(fits).collect();
+        let candidate = format!("{}{tail}", short.trim_end());
+        (!taken(&candidate)).then_some(candidate)
+    })
 }
 
 /// Extensions Windows Explorer marks `NeverShowExt` (shortcuts).
@@ -186,29 +217,49 @@ fn expand_pattern(pattern: &str, n: i64, stem: &str, ext: &str, dates: &Dates) -
 
 // CONIN$/CONOUT$ and COM/LPT with a superscript ¹, ² or ³ are device names too, as archive
 // extraction already treats them in rf-archive's windows_safe().
-const RESERVED: [&str; 30] = [
-    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "COM¹", "COM²", "COM³", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT¹",
+const RESERVED: [&str; 32] = [
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "COM¹", "COM²", "COM³", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT¹",
     "LPT²", "LPT³",
 ];
 
+/// Whether Windows keeps this name for a device (CON, NUL, COM1, `COM¹`...), whatever comes after its first dot.
+pub fn is_device_name(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or("").trim_end().to_uppercase();
+    RESERVED.contains(&base.as_str())
+}
+
 /// Validates a single file name against Windows rules.
 /// File Explorer's rule for several items renamed to one name (discussion 1214): when every new name is the same, they become
-/// "name (1)", "name (2)", ... in order, the number before the extension ("photo (2).jpg"). `None` when the names differ (a pattern
+/// "name (1)", "name (2)", ... in order. The number goes before a file's extension ("photo (2).jpg") but after a folder's whole
+/// name ("Release 1.2 (2)"). `is_dir` takes the item's index in the selection. `None` when the names differ (a pattern
 /// made them different already) or there is only one. `taken` says whether a name is used by another item of the folder (compared
-/// without case); such a number is skipped, as Explorer skips it.
-pub fn number_same_names(names: &[String], taken: impl Fn(&str) -> bool) -> Option<Vec<String>> {
+/// without case); such a number is skipped, as Explorer skips it. `number` writes the number as Settings has it (issue 5754).
+pub fn number_same_names(names: &[String], is_dir: impl Fn(usize) -> bool, number: impl Fn(u32) -> String, taken: impl Fn(&str) -> bool) -> Option<Vec<String>> {
     if names.len() < 2 || names[0].is_empty() || names.iter().any(|n| n.to_lowercase() != names[0].to_lowercase()) {
         return None;
     }
-    let (stem, ext) = match names[0].rfind('.') {
-        Some(i) if i > 0 => (&names[0][..i], &names[0][i..]),
-        _ => (names[0].as_str(), ""),
-    };
     let mut out = Vec::with_capacity(names.len());
     let mut n = 1u32;
     while out.len() < names.len() {
-        let candidate = format!("{stem} ({n}){ext}");
+        // A taken number advances the counter, but the same item still needs a name.
+        let (stem, ext) = split_ext(&names[0], is_dir(out.len()));
+        let tail = format!("{}{ext}", number(n));
+        // The number and extension alone can pass the limit, as in free_name; no stem
+        // shortening can save that, so there is no numbered name to give.
+        if tail.encode_utf16().count() > 255 {
+            return None;
+        }
+        // A long name is shortened so that the number fits, as in free_name: a name at the
+        // 255-unit limit otherwise gained a number it could not keep and the rename was refused.
+        let mut room = 255usize.saturating_sub(tail.encode_utf16().count());
+        let fits = |c: &char| {
+            let left = room.checked_sub(c.len_utf16());
+            room = left.unwrap_or(0);
+            left.is_some()
+        };
+        let short: String = stem.chars().take_while(fits).collect();
+        let candidate = format!("{}{tail}", short.trim_end());
         n += 1;
         if !taken(&candidate) {
             out.push(candidate);
@@ -227,8 +278,7 @@ pub fn validate(name: &str) -> Result<(), RenameError> {
     if name.ends_with('.') || name.ends_with(' ') {
         return Err(RenameError::TrailingDotSpace);
     }
-    let base = name.split('.').next().unwrap_or("").trim_end().to_uppercase();
-    if RESERVED.contains(&base.as_str()) {
+    if is_device_name(name) {
         return Err(RenameError::Reserved);
     }
     // Windows counts a name in UTF-16 units, not characters: 128 emoji are 256 units and cannot be made.
@@ -329,6 +379,7 @@ fn transform(item: &RenameItem, idx: usize, spec: &RenameSpec, re: Option<&Resul
             format!("{words}{ext_part}")
         }
         Mode::PrefixSuffix { prefix, suffix } => format!("{prefix}{target}{suffix}"),
+        Mode::Names(names) => names.get(idx).and_then(|n| n.as_deref()).unwrap_or(target).to_string(),
     };
     Ok(format!("{body}{tail}"))
 }
@@ -341,22 +392,40 @@ pub fn compute(items: &[RenameItem], spec: &RenameSpec) -> Vec<Result<String, Re
         .enumerate()
         .map(|(i, it)| {
             let n = transform(it, i, spec, re.as_ref())?;
-            validate(&n)?;
+            // (a name that stays needs no permission: "2026-12-27 12:30.png" is an ordinary one on Linux, and one such file among the
+            // selected ones stopped the whole rename)
+            if n != it.name {
+                validate(&n)?;
+            }
             Ok(n)
         })
         .collect();
 
-    let mut count: HashMap<String, usize> = HashMap::new();
-    for n in out.iter().flatten() {
-        *count.entry(n.to_lowercase()).or_default() += 1;
+    // One lowercase key per new name, borrowed by the checks below: lowercasing again in each
+    // of them (and every sibling name) was most of a recompute, which runs on every keystroke.
+    let keys: Vec<Option<String>> = out.iter().map(|r| r.as_ref().ok().map(|n| n.to_lowercase())).collect();
+    let mut count: HashMap<&str, usize> = HashMap::with_capacity(keys.len());
+    for k in keys.iter().flatten() {
+        *count.entry(k.as_str()).or_default() += 1;
     }
-    let existing: HashSet<String> = spec.existing.iter().map(|s| s.to_lowercase()).collect();
-    for r in out.iter_mut() {
-        if let Ok(n) = r {
-            let k = n.to_lowercase();
-            if count.get(&k).copied().unwrap_or(0) > 1 {
+    // (names that only stay are side by side already: "Makefile" and "makefile" on Linux, where they stopped the whole rename)
+    let moving: HashSet<&str> = items
+        .iter()
+        .zip(&out)
+        .zip(&keys)
+        .filter_map(|((it, r), k)| match (r, k) {
+            (Ok(n), Some(k)) if *n != it.name => Some(k.as_str()),
+            _ => None,
+        })
+        .collect();
+    for (r, k) in out.iter_mut().zip(&keys) {
+        if let Some(k) = k {
+            if !moving.contains(k.as_str()) {
+                continue;
+            }
+            if count.get(k.as_str()).copied().unwrap_or(0) > 1 {
                 *r = Err(RenameError::Duplicate);
-            } else if existing.contains(&k) {
+            } else if spec.existing.contains(k.as_str()) {
                 *r = Err(RenameError::Exists);
             }
         }
@@ -397,14 +466,22 @@ pub fn plan(pairs: &[(String, String)], tmp: impl Fn(usize) -> String) -> Vec<St
 /// A name typed or pasted with characters Windows does not allow, made into one it does, the way a person would have written it:
 /// a colon becomes " - " ("Episode 1: The Beginning" is "Episode 1 - The Beginning"), a slash, a backslash and a bar become "-" (so
 /// "1/2" stays readable as "1-2" instead of turning into "12"), a double quote becomes a single one, and `* ? < >` and control
-/// characters go. Runs of spaces are made one, and the spaces and dots Windows takes off a name's end go too, as do the spaces in
-/// front of the extension ("doc2   .docx" is "doc2.docx", as File Explorer makes it: a name pasted from a page or a mail often brings
-/// them). A name that is fine is given back as it is.
+/// characters go, with the second of two spaces that only meet because of it. Spaces typed one after another stay, as in File
+/// Explorer (issue 6318). The spaces and dots Windows takes off a name's end go too, as do the spaces in front of the extension
+/// ("doc2   .docx" is "doc2.docx", as File Explorer makes it: a name pasted from a page or a mail often brings them). A name that
+/// is fine is given back as it is.
 ///
 /// Issue 370: a single such character made the rename fail, and what had been typed was lost. Explorer only says the name is wrong.
 pub fn tidy_name(name: &str) -> String {
     let mut out = String::with_capacity(name.len() + 8);
+    // a character was just taken out or a colon spelled out: a space now would stand beside one it was not typed beside
+    let mut joined = false;
     for c in name.chars() {
+        if c == ' ' && joined && out.ends_with(' ') {
+            joined = false;
+            continue;
+        }
+        joined = matches!(c, ':' | '*' | '?' | '<' | '>') || (c as u32) < 0x20;
         match c {
             ':' => out.push_str(if out.ends_with(' ') { "- " } else { " - " }),
             '/' | '\\' | '|' => out.push('-'),
@@ -414,13 +491,7 @@ pub fn tidy_name(name: &str) -> String {
             c => out.push(c),
         }
     }
-    let mut single = String::with_capacity(out.len());
-    for c in out.chars() {
-        if !(c == ' ' && single.ends_with(' ')) {
-            single.push(c);
-        }
-    }
-    let name = single.trim_start().trim_end_matches([' ', '.']);
+    let name = out.trim_start().trim_end_matches([' ', '.']);
     // (only before the last dot, and not when nothing else is in front of it: " .gitignore" lost its space above already)
     match name.rfind('.') {
         Some(dot) if name[..dot].ends_with(' ') && !name[..dot].trim_end().is_empty() => format!("{}{}", name[..dot].trim_end(), &name[dot..]),
@@ -489,6 +560,41 @@ pub fn apply_edit(name: &str, edit: &Edit) -> String {
     out
 }
 
+/// The length of the extension `text` shows (its dot counted), for a name that had `original` (with its dot; empty for a folder, a name
+/// without one, or where the list hides it). While `original` is still at the end it is that, so a name whose stem was deleted
+/// (".png") keeps it; once the extension itself was edited it is what follows the last dot. Pure.
+fn shown_ext_len(text: &str, original: &str) -> usize {
+    if original.is_empty() {
+        0
+    } else if text.ends_with(original) {
+        original.len()
+    } else {
+        text.rfind('.').filter(|dot| *dot > 0).map_or(0, |dot| text.len() - dot)
+    }
+}
+
+/// The edit that turned the leading name `before` into `after`, done to `name`. An edit in front of the leading name's extension is made
+/// in front of this name's own one and never reaches into it: counted over the whole name, deleting a long .mp4's name took the
+/// extension off a shorter .png beside it (Discord, 2026-12-25). An edit of the extension itself is made as [`apply_edit`] places it.
+/// `name_ext`, `lead_ext`: the extensions the two names had at the start ([`shown_ext_len`]). `replaced`: the text the edit took out, where
+/// the box knows it: a whole name typed over is a new name for all of them. Told from the two texts alone, "Report" typed over with "R"
+/// was a deletion at the end, and the other names kept their letters (Discord, 2026-12-25). Pure.
+pub fn carry_edit(name: &str, name_ext: &str, before: &str, after: &str, lead_ext: &str, replaced: Option<&str>) -> String {
+    let (stem, ext) = before.split_at(before.len() - shown_ext_len(before, lead_ext));
+    let all = !before.is_empty() && replaced == Some(before);
+    let Some(after_stem) = after.strip_suffix(ext) else {
+        if all {
+            return after.to_string();
+        }
+        return apply_edit(name, &edit_between(before, after));
+    };
+    let (own, keep) = name.split_at(name.len() - shown_ext_len(name, name_ext));
+    if all || (!stem.is_empty() && replaced == Some(stem)) {
+        return format!("{after_stem}{keep}");
+    }
+    apply_edit(own, &edit_between(stem, after_stem)) + keep
+}
+
 /// The tokens the in-place rename can insert ({n:02}, {today}, {created}, {date}), filled in for one item: `n` is its place in the
 /// view (from 1), the dates are the item's own. Other braces stay as they are.
 pub fn fill_tokens(text: &str, n: i64, modified_ms: i64, created_ms: i64) -> String {
@@ -505,18 +611,64 @@ pub fn fill_tokens(text: &str, n: i64, modified_ms: i64, created_ms: i64) -> Str
 
 #[cfg(test)]
 mod tests {
+    /// A folder's name has no extension: its number goes after the whole name (#6858).
+    /// Issue 7318: names typed one by one keep the extension unless it is renamed too, and go through the same checks as the others.
+    #[test]
+    fn names_typed_one_by_one() {
+        use super::{Mode, RenameError, RenameItem, RenameSpec, compute};
+        let items = [RenameItem::new("a.jpg", false, 0), RenameItem::new("b.jpg", false, 0), RenameItem::new("v1.2", true, 0)];
+        let run = |names: [Option<&str>; 3], include_ext: bool| {
+            let mut spec = RenameSpec::new(Mode::Names(names.iter().map(|n| n.map(str::to_string)).collect()));
+            spec.include_ext = include_ext;
+            spec.existing = RenameSpec::existing_set(["Taken.jpg"]);
+            compute(&items, &spec)
+        };
+        assert_eq!(run([Some("beach"), None, Some("v1.3")], false), [Ok("beach.jpg".into()), Ok("b.jpg".into()), Ok("v1.3".into())]);
+        assert_eq!(run([Some("beach.png"), None, None], true)[0], Ok("beach.png".into()));
+        assert_eq!(run([Some("b"), Some("a"), None], false), [Ok("b.jpg".into()), Ok("a.jpg".into()), Ok("v1.2".into())], "two names can be swapped");
+        assert_eq!(run([Some("b"), None, None], false)[0], Err(RenameError::Duplicate));
+        assert_eq!(run([Some("taken"), Some("x/y"), None], false)[..2], [Err(RenameError::Exists), Err(RenameError::InvalidChars)]);
+        assert_eq!(run([Some(""), None, None], true)[0], Err(RenameError::Empty));
+    }
+
+    #[test]
+    fn f2_numbers_the_whole_folder_name_even_when_it_contains_a_dot() {
+        let explorer = |n: u32| format!(" ({n})");
+        let folders = vec!["Release 1.2".to_string(); 2];
+        let names = super::number_same_names(&folders, |_| true, explorer, |n| n == "Release 1.2 (1)").unwrap();
+        assert_eq!(names, ["Release 1.2 (2)", "Release 1.2 (3)"]);
+
+        // A folder and a file can end up with the same name. Skipping a number must not switch their kinds.
+        let mixed = vec!["report.txt".to_string(); 2];
+        let names = super::number_same_names(&mixed, |i| i == 0, |n| format!("_{n:02}"), |n| n == "report.txt_01").unwrap();
+        assert_eq!(names, ["report.txt_02", "report_03.txt"]);
+    }
+
     /// Discussion 1214: several items renamed to one name are numbered as File Explorer numbers them.
     #[test]
     fn several_items_renamed_to_one_name_are_numbered() {
+        let explorer = |n: u32| format!(" ({n})");
         let same = vec!["Holiday".to_string(); 3];
-        assert_eq!(super::number_same_names(&same, |_| false).unwrap(), ["Holiday (1)", "Holiday (2)", "Holiday (3)"]);
+        assert_eq!(super::number_same_names(&same, |_| false, explorer, |_| false).unwrap(), ["Holiday (1)", "Holiday (2)", "Holiday (3)"]);
         let with_ext = vec!["photo.jpg".to_string(), "PHOTO.jpg".to_string()];
-        assert_eq!(super::number_same_names(&with_ext, |_| false).unwrap(), ["photo (1).jpg", "photo (2).jpg"]);
+        assert_eq!(super::number_same_names(&with_ext, |_| false, explorer, |_| false).unwrap(), ["photo (1).jpg", "photo (2).jpg"]);
         // a number another item of the folder already has is skipped
-        assert_eq!(super::number_same_names(&same[..2], |n| n == "Holiday (1)").unwrap(), ["Holiday (2)", "Holiday (3)"]);
-        assert!(super::number_same_names(&["a".to_string(), "b".to_string()], |_| false).is_none(), "different names stay");
-        assert!(super::number_same_names(&["a".to_string()], |_| false).is_none(), "one item stays");
-        assert_eq!(super::number_same_names(&vec![".env".to_string(); 2], |_| false).unwrap(), [".env (1)", ".env (2)"]);
+        assert_eq!(super::number_same_names(&same[..2], |_| false, explorer, |n| n == "Holiday (1)").unwrap(), ["Holiday (2)", "Holiday (3)"]);
+        assert!(super::number_same_names(&["a".to_string(), "b".to_string()], |_| false, explorer, |_| false).is_none(), "different names stay");
+        assert!(super::number_same_names(&["a".to_string()], |_| false, explorer, |_| false).is_none(), "one item stays");
+        assert_eq!(super::number_same_names(&vec![".env".to_string(); 2], |_| false, explorer, |_| false).unwrap(), [".env (1)", ".env (2)"]);
+        // the number written another way stays before the extension, and a taken name is still skipped (issue 5754)
+        let low_line = |n: u32| format!("_{n:02}");
+        assert_eq!(super::number_same_names(&with_ext, |_| false, low_line, |n| n == "photo_01.jpg").unwrap(), ["photo_02.jpg", "photo_03.jpg"]);
+        // a name at the limit is shortened so the number fits, for a file and for a folder
+        for (long, folder) in [(format!("{}.txt", "a".repeat(251)), false), ("a".repeat(255), true), (format!("{}.txt", "\u{1f600}".repeat(125)), false)] {
+            let numbered = super::number_same_names(&vec![long; 2], |_| folder, explorer, |_| false).unwrap();
+            assert!(numbered.iter().all(|n| super::validate(n).is_ok()), "{numbered:?}");
+            assert!(numbered[0].contains(" (1)") && numbered[1].contains(" (2)"), "{numbered:?}");
+        }
+        // an extension that leaves no room for the number has no numbered name
+        let long_ext = format!("a.{}", "b".repeat(252));
+        assert_eq!(super::number_same_names(&vec![long_ext; 2], |_| false, explorer, |_| false), None);
     }
 
     /// Issue 370's own examples, and the rest of the characters.
@@ -525,6 +677,8 @@ mod tests {
         use super::tidy_name;
         assert_eq!(tidy_name("Report: draft 2026?.txt"), "Report - draft 2026.txt");
         assert_eq!(tidy_name("Notes: Q4 \"final\""), "Notes - Q4 'final'");
+        assert_eq!(tidy_name("Notes:  Final.txt"), "Notes -  Final.txt");
+        assert_eq!(tidy_name("this *  that"), "this  that");
         assert_eq!(tidy_name("Episode 1: The Beginning"), "Episode 1 - The Beginning");
         assert_eq!(tidy_name("Episode 1 : The Beginning"), "Episode 1 - The Beginning", "no double spaces around the dash");
         assert_eq!(tidy_name("AC/DC 1\\2 | live"), "AC-DC 1-2 - live");
@@ -535,10 +689,38 @@ mod tests {
         assert_eq!(tidy_name("doc2   .docx"), "doc2.docx", "spaces before the extension go, as in File Explorer");
         assert_eq!(tidy_name("a .b.txt"), "a .b.txt", "only before the last dot");
         assert_eq!(tidy_name("photo 1 . jpg"), "photo 1. jpg");
+        assert_eq!(tidy_name("Beethoven  Symphony No. 5"), "Beethoven  Symphony No. 5", "typed spaces stay (issue 6318)");
+        assert_eq!(tidy_name("Beethoven  Symphony: No. 5"), "Beethoven  Symphony - No. 5", "also where something else is tidied");
+        assert_eq!(tidy_name("this * that"), "this that", "no double space where a character went");
         assert_eq!(tidy_name("???"), "", "nothing left: the caller says so");
     }
 
     use super::*;
+
+    #[test]
+    fn names_that_differ_only_in_case_and_stay_do_not_stop_the_rest() {
+        let items: Vec<RenameItem> = ["Makefile", "makefile", "readme", "IMG_1.png"].iter().map(|s| RenameItem::new(*s, false, 0)).collect();
+        let find = |find: &str, replace: &str| {
+            let mode = Mode::FindReplace { find: find.into(), replace: replace.into(), case_insensitive: false, regex: false };
+            compute(&items, &RenameSpec { existing: RenameSpec::existing_set(["README"]), ..RenameSpec::new(mode) })
+        };
+        assert_eq!(find("IMG_", "Photo "), [Ok("Makefile".into()), Ok("makefile".into()), Ok("readme".into()), Ok("Photo 1.png".into())]);
+        // a name that changes into one of them is still refused, and so is the one it would meet
+        assert_eq!(find("IMG_1.png", "x")[3], Ok("IMG_1.png".into()));
+        let r = find("Make", "make");
+        assert_eq!(r[..3], [Err(RenameError::Duplicate), Err(RenameError::Duplicate), Ok("readme".into())]);
+        assert_eq!(find("readme", "Readme")[2], Err(RenameError::Exists));
+    }
+
+    #[test]
+    fn a_name_that_stays_is_no_mistake_of_the_rename() {
+        let items: Vec<RenameItem> = ["shot 12:30.png", "IMG_1.png", "NUL"].iter().map(|s| RenameItem::new(*s, false, 0)).collect();
+        let find = |find: &str| RenameSpec::new(Mode::FindReplace { find: find.into(), replace: "Photo ".into(), case_insensitive: false, regex: false });
+        let names = |spec: &RenameSpec| compute(&items, spec);
+        assert_eq!(names(&find("IMG_")), [Ok("shot 12:30.png".into()), Ok("Photo 1.png".into()), Ok("NUL".into())]);
+        // one that does change has to be right
+        assert_eq!(names(&find("shot "))[0], Err(RenameError::InvalidChars));
+    }
 
     #[test]
     fn an_edit_in_one_name_happens_in_all_of_them() {
@@ -561,6 +743,57 @@ mod tests {
         assert_eq!(all(&["abcdef", "ab"], "abcdef", "abf"), ["abf", "ab"]);
         // characters, not bytes
         assert_eq!(all(&["Özet", "Çiçek"], "Özet", "zet"), ["zet", "içek"]);
+    }
+
+    /// Discord, 2026-12-25: a video and a screenshot renamed together, and the screenshot lost its ".png".
+    #[test]
+    fn an_edit_of_the_name_leaves_every_extension() {
+        // each keystroke is an edit of its own, as the box reports them
+        fn typed(lead: &str, lead_ext: &str, others: &[(&str, &str)], steps: &[&str]) -> Vec<String> {
+            let mut before = lead.to_string();
+            let mut names: Vec<String> = others.iter().map(|(n, _)| n.to_string()).collect();
+            for now in steps {
+                for (n, (_, ext)) in names.iter_mut().zip(others) {
+                    *n = carry_edit(n, ext, &before, now, lead_ext, None);
+                }
+                before = now.to_string();
+            }
+            names
+        }
+        let others = [("Shot.png", ".png"), ("A much longer name.jpeg", ".jpeg")];
+        // the name deleted at once, then a new one typed, a dot in it
+        assert_eq!(typed("Recording.mp4", ".mp4", &others, &[".mp4"]), [".png", ".jpeg"]);
+        assert_eq!(typed("Recording.mp4", ".mp4", &others, &[".mp4", "4.mp4", "4..mp4", "4. .mp4", "4. M.mp4"]), ["4. M.png", "4. M.jpeg"]);
+        // deleted one Backspace after another
+        let back: Vec<String> = (0..9).rev().map(|n| format!("{}.mp4", &"Recording"[..n])).collect();
+        assert_eq!(typed("Recording.mp4", ".mp4", &others, &back.iter().map(String::as_str).collect::<Vec<_>>()), [".png", ".jpeg"]);
+        // typed at the end, a dot too: in front of every extension
+        assert_eq!(typed("a.mp4", ".mp4", &others, &["a..mp4", "a.2.mp4"]), ["Shot.2.png", "A much longer name.2.jpeg"]);
+        // the leading item is a folder (or its extension is hidden): the files keep theirs
+        assert_eq!(typed("Trip", "", &others, &["P", "Pa"]), ["Pa.png", "Pa.jpeg"]);
+        // a dot in a folder's name, and in a name whose extension the list hides, is no extension
+        assert_eq!(typed("a.mp4", ".mp4", &[("v1.2", "")], &["a_x.mp4"]), ["v1.2_x"]);
+        // the extension itself edited in the leading name: placed as before
+        assert_eq!(typed("a.txt", ".txt", &[("bb.txt", ".txt")], &["a.tx", "a.t", "a.", "a.m", "a.md"]), ["bb.md"]);
+    }
+
+    /// Discord, 2026-12-25: Ctrl+A and a new name that shares its first or last letter with the old one.
+    #[test]
+    fn a_whole_name_typed_over_is_the_new_name_of_all() {
+        let carry = |name: &str, ext: &str, before: &str, after: &str, lead: &str, replaced: &str| carry_edit(name, ext, before, after, lead, Some(replaced));
+        // the name part selected, its first letter typed again
+        assert_eq!(carry("Shot.png", ".png", "Report.mp4", "R.mp4", ".mp4", "Report"), "R.png");
+        // and its last one
+        assert_eq!(carry("Shot.png", ".png", "Report.mp4", "t.mp4", ".mp4", "Report"), "t.png");
+        // folders, or hidden extensions: the box holds the name alone
+        assert_eq!(carry("Holiday", "", "Trip", "T", "", "Trip"), "T");
+        // the extension selected as well: gone from the leading name, and from the others
+        assert_eq!(carry("Shot.png", ".png", "Report.mp4", "R", ".mp4", "Report.mp4"), "R");
+        // pasted over with a name that has the same extension: the others keep their own
+        assert_eq!(carry("Shot.png", ".png", "Report.mp4", "Rome.mp4", ".mp4", "Report.mp4"), "Rome.png");
+        // a part typed over, or one letter deleted, is an edit in place as before
+        assert_eq!(carry("Shot 1.png", ".png", "Report 1.mp4", "Report 2.mp4", ".mp4", "1"), "Shot 2.png");
+        assert_eq!(carry("Shot.png", ".png", "Report.mp4", "Repor.mp4", ".mp4", "t"), "Sho.png");
     }
 
     #[test]
@@ -697,7 +930,7 @@ mod tests {
         assert_eq!(compute(&items(&["a"]), &pat("", 1, 1))[0], Err(RenameError::Empty));
         assert_eq!(validate("a."), Err(RenameError::TrailingDotSpace));
         let mut s = pat("keep", 1, 1);
-        s.existing = vec!["KEEP".into()];
+        s.existing = RenameSpec::existing_set(["KEEP"]);
         assert_eq!(compute(&items(&["a"]), &s)[0], Err(RenameError::Exists));
     }
 
@@ -705,7 +938,7 @@ mod tests {
     /// the way archive extraction already treats them; near names stay allowed.
     #[test]
     fn reserved_device_names_beyond_the_usual_list_are_refused() {
-        for name in ["CONIN$", "conout$.txt", "COM¹", "lpt².log", "COM³.txt", "LPT¹"] {
+        for name in ["CONIN$", "conout$.txt", "COM0", "lpt0.txt", "COM¹", "lpt².log", "COM³.txt", "LPT¹"] {
             assert_eq!(validate(name), Err(RenameError::Reserved), "{name}");
         }
         for name in ["COM10", "CONSOLE", "COM¹0"] {
@@ -750,6 +983,22 @@ mod tests {
         let want: HashSet<String> = ["b", "c", "y", "same"].iter().map(|s| s.to_string()).collect();
         assert_eq!(fs, want);
         assert_eq!(plan(&[("a.txt".into(), "A.txt".into())], |i| format!("~t{i}")), vec![st("a.txt", "A.txt")]);
+    }
+
+    #[test]
+    fn a_taken_name_gets_the_first_free_number() {
+        let taken = |names: &'static [&'static str]| move |n: &str| names.contains(&n);
+        assert_eq!(free_name("a.txt", false, taken(&["a.txt"])).as_deref(), Some("a (2).txt"));
+        assert_eq!(free_name("a.txt", false, taken(&["a.txt", "a (2).txt", "a (3).txt"])).as_deref(), Some("a (4).txt"));
+        assert_eq!(free_name("v1.2", true, taken(&["v1.2"])).as_deref(), Some("v1.2 (2)"), "a folder's dot is not an extension");
+        assert_eq!(free_name(".gitignore", false, taken(&[])).as_deref(), Some(".gitignore (2)"));
+        assert_eq!(free_name("a.txt", false, |_| true), None);
+        for long in [format!("{}.txt", "a".repeat(251)), format!("{}.txt", "😀".repeat(125))] {
+            let free = free_name(&long, false, |_| false).unwrap();
+            assert!(free.ends_with(" (2).txt") && validate(&free).is_ok(), "{free}");
+        }
+        // an extension that leaves no room for the number has no free name
+        assert_eq!(free_name(&format!("a.{}", "b".repeat(252)), false, |_| false), None);
     }
 
     #[test]

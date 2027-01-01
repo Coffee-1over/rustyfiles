@@ -14,8 +14,7 @@ use crate::t;
 use crate::theme::{self, Palette};
 
 fn small_button(id: impl Into<ElementId>, icon: L, tip: &'static str, p: &Palette, run: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
-    div()
-        .id(id)
+    rf_ui::a11y::button(div().id(id), tip)
         .size(px(32.))
         .flex_shrink_0()
         .flex()
@@ -214,7 +213,7 @@ fn program_row(p: &Palette, ix: usize, pi: usize, n: usize, path: &str, is_defau
 }
 
 fn rule_card(p: &Palette, ix: usize, r: &OpenRule) -> AnyElement {
-    let (on, n) = (r.double_click, r.programs.len());
+    let (on, only, n) = (r.double_click, r.only_these, r.programs.len());
     let head = h_flex()
         .gap_2()
         .child(button(("or-exts", ix), p, t!("Uzantıları değiştir"), move |window, cx| ask_exts(Some(ix), window, cx)))
@@ -250,6 +249,24 @@ fn rule_card(p: &Palette, ix: usize, r: &OpenRule) -> AnyElement {
                     settings::update(cx, move |s| {
                         if let Some(r) = s.open_rules.get_mut(ix) {
                             r.double_click = !on;
+                        }
+                    })
+                })),
+        )
+        .child(
+            h_flex()
+                .min_h(px(52.))
+                .pl(px(50.))
+                .pr_4()
+                .gap_3()
+                .items_center()
+                .border_t_1()
+                .border_color(p.border)
+                .child(div().flex_1().min_w_0().text_sm().child(t!("\"Birlikte aç\" menüsünde yalnızca bu programları göster")))
+                .child(switch(("or-only", ix), p, only, move |_, cx| {
+                    settings::update(cx, move |s| {
+                        if let Some(r) = s.open_rules.get_mut(ix) {
+                            r.only_these = !only;
                         }
                     })
                 })),
@@ -308,7 +325,7 @@ mod tests {
     use super::{exts_answer, rule_line};
 
     fn rule(exts: &[&str], programs: &[&str], double_click: bool) -> OpenRule {
-        OpenRule { exts: exts.iter().map(|s| s.to_string()).collect(), programs: programs.iter().map(|s| s.to_string()).collect(), double_click }
+        OpenRule { exts: exts.iter().map(|s| s.to_string()).collect(), programs: programs.iter().map(|s| s.to_string()).collect(), double_click, ..Default::default() }
     }
 
     #[test]

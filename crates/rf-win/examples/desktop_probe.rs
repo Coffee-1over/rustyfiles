@@ -93,7 +93,7 @@ fn main() {
                 drop(dec);
                 let t = Instant::now();
                 let out = render_all(&wp, &RenderOptions { anchor: TileAnchor::VirtualScreen, cache: None }, &ImageDecoder, &DiskStamper);
-                println!("  decode + one bitmap per monitor, no cache: {:?} -> {}", t.elapsed(), out.iter().map(|b| format!("{}x{}{}", b.bitmap.width, b.bitmap.height, b.note.as_ref().map(|n| format!(" [{n}]")).unwrap_or_default())).collect::<Vec<_>>().join(", "));
+                println!("  decode + one bitmap per monitor, no cache: {:?} -> {}", t.elapsed(), out.iter().map(|b| format!("{}{}", b.bitmap.as_ref().map_or_else(|| "solid".into(), |bmp| format!("{}x{}", bmp.width, bmp.height)), b.note.as_ref().map(|n| format!(" [{n}]")).unwrap_or_default())).collect::<Vec<_>>().join(", "));
             }
             None => println!("  --render: no picture to decode"),
         }
@@ -140,7 +140,7 @@ fn main() {
     };
     let c = count(&model);
     println!("  merged, hidden and system files hidden: {} items = {} virtual + {} user + {} public; names in both folders (items): {}", c.0, c.1, c.2, c.3, c.4);
-    model.set_visibility(Visibility { show_hidden: true, show_system: true, dot_hidden: false });
+    model.set_visibility(Visibility { show_hidden: true, show_system: true, ..Default::default() });
     let c2 = count(&model);
     println!("  merged, show hidden + system on:        {} items = {} virtual + {} user + {} public", c2.0, c2.1, c2.2, c2.3);
     model.set_visibility(Visibility::default());

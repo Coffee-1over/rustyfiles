@@ -143,6 +143,61 @@ fn an_offer_is_asked_and_the_files_arrive_whole() {
 }
 
 #[test]
+fn a_file_that_shrank_after_the_offer_does_not_arrive_as_complete() {
+    let a = device("A", true);
+    let b = device("B", true);
+    b.nearby.set_visibility(Visibility::Everyone);
+    let src = tempfile::tempdir().unwrap();
+    let file = src.path().join("report.txt");
+    std::fs::write(&file, b"complete").unwrap();
+    let send = || a.nearby.send_to_address(addr(&b), vec![file.to_string_lossy().into()]).unwrap();
+
+    send();
+    let Ev::Offer(offer) = next(&b.events) else { panic!() };
+    assert_eq!(offer.total_bytes, 8);
+    std::fs::write(&file, b"cut").unwrap();
+    b.nearby.accept(offer.id, b.inbox.path().to_string_lossy().into());
+    let Ev::Finished(_, received) = next(&b.events) else { panic!() };
+    let Ev::Finished(_, sent) = next(&a.events) else { panic!() };
+    assert!(!received.ok && !sent.ok, "{received:?} {sent:?}");
+    assert!(std::fs::read_dir(b.inbox.path()).unwrap().next().is_none());
+
+    // The same file at its new size can be offered again.
+    send();
+    let Ev::Offer(offer) = next(&b.events) else { panic!() };
+    assert_eq!(offer.total_bytes, 3);
+    b.nearby.accept(offer.id, b.inbox.path().to_string_lossy().into());
+    assert!(matches!(next(&b.events), Ev::Finished(_, r) if r.ok));
+    assert!(matches!(next(&a.events), Ev::Finished(_, r) if r.ok));
+    assert_eq!(std::fs::read(b.inbox.path().join("report.txt")).unwrap(), b"cut");
+}
+
+/// A log that is written to while the other device's user still looks at the offer: the part that was offered arrives, and so do the
+/// files beside it.
+#[test]
+fn a_file_that_grew_after_the_offer_arrives_as_it_was_offered() {
+    let a = device("A", true);
+    let b = device("B", true);
+    b.nearby.set_visibility(Visibility::Everyone);
+    let src = tempfile::tempdir().unwrap();
+    let top = src.path().join("work");
+    std::fs::create_dir(&top).unwrap();
+    std::fs::write(top.join("app.log"), b"first line\n").unwrap();
+    std::fs::write(top.join("notes.txt"), b"notes").unwrap();
+
+    a.nearby.send_to_address(addr(&b), vec![top.to_string_lossy().into()]).unwrap();
+    let Ev::Offer(offer) = next(&b.events) else { panic!() };
+    assert_eq!(offer.total_bytes, 16);
+    std::fs::write(top.join("app.log"), b"first line\nsecond line\n").unwrap();
+    b.nearby.accept(offer.id, b.inbox.path().to_string_lossy().into());
+    let Ev::Finished(_, received) = next(&b.events) else { panic!() };
+    let Ev::Finished(_, sent) = next(&a.events) else { panic!() };
+    assert!(received.ok && sent.ok, "{received:?} {sent:?}");
+    assert_eq!(std::fs::read(b.inbox.path().join("work/app.log")).unwrap(), b"first line\n");
+    assert_eq!(std::fs::read(b.inbox.path().join("work/notes.txt")).unwrap(), b"notes");
+}
+
+#[test]
 fn a_declined_offer_sends_nothing() {
     let a = device("A", true);
     let b = device("B", true);
@@ -266,6 +321,36 @@ fn a_broken_transfer_goes_on_and_a_damaged_part_is_sent_again() {
 }
 
 #[test]
+fn a_folder_arrives_without_what_a_broken_transfer_left_under_other_names() {
+    let a = device("A", true);
+    let b = device("B", true);
+    b.nearby.set_visibility(Visibility::Everyone);
+    let src = tempfile::tempdir().unwrap();
+    let top = sample(src.path());
+    let dest = tempfile::tempdir().unwrap();
+    // an earlier transfer of a folder of this name broke off; the files it was at are not in the folder any more
+    let stage = dest.path().join(format!("project{}", rf_nearby::PART));
+    std::fs::create_dir_all(stage.join("sub")).unwrap();
+    std::fs::create_dir_all(stage.join("empty")).unwrap();
+    std::fs::create_dir_all(stage.join("old").join("deep")).unwrap();
+    for half in ["video.mp4", "sub/half.zip", "empty/half.txt", "old/deep/half.jpg"] {
+        std::fs::write(stage.join(half), b"half").unwrap();
+    }
+    let big = std::fs::read(top.join("sub").join("big.bin")).unwrap();
+    std::fs::write(stage.join("sub").join("big.bin"), &big[..5 << 20]).unwrap();
+
+    a.nearby.send_to_address(addr(&b), vec![top.to_string_lossy().into()]).unwrap();
+    let Ev::Offer(offer) = next(&b.events) else { panic!() };
+    b.nearby.accept(offer.id, dest.path().to_string_lossy().into());
+    let Ev::Finished(_, r) = next(&b.events) else { panic!() };
+    assert!(r.ok, "{r:?}");
+    let arrived = dest.path().join("project");
+    same_tree(&top, &arrived);
+    let count = |p: &Path| walkdir(p).len();
+    assert_eq!(count(&arrived), count(&top), "{:?}", walkdir(&arrived));
+}
+
+#[test]
 fn a_device_cannot_pile_up_offers() {
     let a = device("A", true);
     let b = device("B", true);
@@ -286,6 +371,21 @@ fn a_device_cannot_pile_up_offers() {
     let Ev::Finished(..) = next(&a.events) else { panic!() };
     a.nearby.send_to_address(addr(&b), vec![file.to_string_lossy().into()]).unwrap();
     assert!(matches!(next(&b.events), Ev::Offer(_)));
+}
+
+#[test]
+fn strangers_cannot_pile_up_pairings() {
+    let b = device("B", true);
+    b.nearby.set_visibility(Visibility::Everyone);
+    let strangers: Vec<Device> = (0..6).map(|i| device(&format!("S{i}"), true)).collect();
+    for s in &strangers {
+        s.nearby.pair_with_address(addr(&b), b.nearby.id()).unwrap();
+    }
+    let mut asked = 0;
+    while let Ok(e) = b.events.recv_timeout(Duration::from_secs(3)) {
+        asked += matches!(e, Ev::Code(..)) as usize;
+    }
+    assert_eq!(asked, 4, "the user is asked about the first four only");
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! Shell actions (open, properties). Each call initializes COM on the calling thread,
 //! so run them on a worker thread — shell extensions can block for seconds.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx};
 use windows::Win32::UI::Shell::{
@@ -88,8 +88,26 @@ fn off_ui<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     std::thread::scope(|s| s.spawn(f).join()).unwrap_or_else(|e| std::panic::resume_unwind(e))
 }
 
+/// Whether a plain open of `path` can bring up a window of the shell's own that the user must see: SmartScreen asking
+/// about a program, a script, a shortcut or a downloaded file (issue 5595). For anything else the shell's error box
+/// would only double ours: a file whose program was removed gets that box and then our Open with window (issue 1520).
+fn shell_may_ask(path: &Path, downloaded: bool) -> bool {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    downloaded
+        || rf_core::openrules::runs_by_itself(&ext)
+        || matches!(ext.as_str(), "js" | "jse" | "wsf" | "wsh" | "msc" | "cpl" | "reg")
+}
+
 fn exec(path: &Path, verb: Option<&str>, args: Option<&str>) -> anyhow::Result<()> {
-    off_ui(|| exec_here(path, verb, args, SEE_MASK_FLAG_NO_UI))
+    // A plain open of something SmartScreen can ask about lets the shell show its prompt: with SEE_MASK_FLAG_NO_UI a
+    // downloaded program never got it and the launch failed silently as "cancelled" (issue 5595). Every other open
+    // and the other verbs (properties, openas) keep the flag: their errors are ours to say.
+    let no_ui = if verb.is_none() && shell_may_ask(path, crate::fileinfo::zone_blocked(path)) {
+        0
+    } else {
+        SEE_MASK_FLAG_NO_UI
+    };
+    off_ui(|| exec_here(path, verb, args, no_ui))
 }
 
 /// `no_ui`: `SEE_MASK_FLAG_NO_UI` for no window of the shell's own when it fails, 0 to let it show one.
@@ -155,7 +173,45 @@ pub fn note_recent(path: &Path) {
     }
     let file = wide(path);
     unsafe { SHAddToRecentDocs(SHARD_PATHW.0 as u32, Some(file.as_ptr().cast())) };
+    // Without Explorer as the shell the call above leaves nothing in the recent items (measured in shell mode: no shortcut was
+    // written for a file that exists), so the shortcut is written here. Windows' own rules stay: nothing when the user switched the
+    // recent items off, and nothing for a file in the temporary folder.
+    if crate::shell_switch::explorer_is_shell() || !crate::dock::startrecent::recent_tracking_on() || path.starts_with(std::env::temp_dir()) {
+        return;
+    }
+    if let Some(dir) = crate::dock::startrecent::recent_dir()
+        && let Err(e) = write_recent_link(&dir, path)
+    {
+        log::warn!("recent items: a shortcut could not be written: {e:#}");
+    }
 }
+
+/// Writes the recent-items shortcut of `target` into `dir`, as Explorer does: `name.ext.lnk`, and `name.ext (2).lnk` for another file of
+/// the same name. A shortcut that is there for the same target is written again, which makes it the newest.
+fn write_recent_link(dir: &Path, target: &Path) -> anyhow::Result<()> {
+    // (Windows keeps the long names in a shortcut: a file named with a short one, `RUNNER~1`, would not be found again and got a second)
+    let target = &crate::wide::long_names(&[target.to_path_buf()]).pop().unwrap_or_else(|| target.to_path_buf());
+    // (two files opened together must not both take the same free name)
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = WRITING.lock().unwrap_or_else(|p| p.into_inner());
+    let link = recent_link_path(dir, target, |l| l.exists().then(|| crate::shortcut::resolve(l).map(|i| i.target).unwrap_or_default()));
+    crate::shortcut::create(&link, target)
+}
+
+/// The shortcut file for `target` in `dir`: the first name that is free or already points at it. `points_at` answers `None` for a name
+/// that is free. After [`SAME_NAME_LINKS`] files of one name the first is taken over.
+fn recent_link_path(dir: &Path, target: &Path, points_at: impl Fn(&Path) -> Option<PathBuf>) -> PathBuf {
+    // (a drive's root has no file name: its letter)
+    let name = target.file_name().map_or_else(|| target.to_string_lossy().replace([':', '\\', '/'], ""), |n| n.to_string_lossy().into_owned());
+    let first = dir.join(format!("{name}.lnk"));
+    std::iter::once(first.clone())
+        .chain((2..=SAME_NAME_LINKS).map(|n| dir.join(format!("{name} ({n}).lnk"))))
+        .find(|l| points_at(l).is_none_or(|t| t.as_os_str().eq_ignore_ascii_case(target.as_os_str())))
+        .unwrap_or(first)
+}
+
+/// How many files of one name keep a shortcut each in the recent items.
+const SAME_NAME_LINKS: usize = 50;
 
 /// Whether `path` may go to Windows' recent items: a path on a disk or a share, not an address (anything with `://`).
 pub fn records_recent(path: &Path) -> bool {
@@ -196,7 +252,9 @@ pub fn open(path: &Path) -> anyhow::Result<()> {
     // A file straight under `\\server` can only be a shared printer (disk shares are folders): connect it as File Explorer's double
     // click does (issue 2488).
     if path.parent().is_some_and(|p| crate::network::server_root(p).is_some()) && path.to_str().is_some_and(|s| s.starts_with(r"\\")) {
-        std::process::Command::new("rundll32.exe")
+        // (by its full path, as PowerShell is: by the name alone another rundll32.exe could be found first)
+        let root = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        std::process::Command::new(root.join(r"System32\rundll32.exe"))
             .arg("printui.dll,PrintUIEntry")
             .arg("/in")
             .arg(format!("/n{}", path.display()))
@@ -245,37 +303,15 @@ pub fn open(path: &Path) -> anyhow::Result<()> {
             }
             open_with(path)
         }
-        // A shortcut whose target is gone: Explorer shows Windows' "Missing Shortcut" window, which offers to delete it. Without a
-        // window of its own the shell answers "cancelled" instead, and a double click did nothing at all (issue 3737). The window is
-        // modal and the target may be on a server that does not answer, so both are on a thread of their own.
-        Err(e) if cancelled(&e) && is_shortcut(path) => {
-            let p = path.to_path_buf();
-            std::thread::spawn(move || {
-                if target_is_gone(&p) {
-                    let _ = exec_here(&p, None, None, 0);
-                }
-            });
-            Err(e)
-        }
         r => r,
     }
 }
 
 /// Whether the shell answered "cancelled" (`ERROR_CANCELLED`): the user said no at the consent prompt, or it had a question and was
 /// told to show no window.
-fn cancelled(e: &anyhow::Error) -> bool {
+pub fn cancelled(e: &anyhow::Error) -> bool {
     use windows::Win32::Foundation::ERROR_CANCELLED;
     e.chain().filter_map(|c| c.downcast_ref::<windows::core::Error>()).any(|w| w.code() == ERROR_CANCELLED.to_hresult())
-}
-
-fn is_shortcut(path: &Path) -> bool {
-    path.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk"))
-}
-
-/// Whether the shortcut names a file or folder that is not there. One to something without a path (a packaged app, a Control Panel
-/// page) is not told to be gone.
-fn target_is_gone(link: &Path) -> bool {
-    crate::shortcut::resolve(link).is_ok_and(|s| !s.target.as_os_str().is_empty() && !s.target.exists())
 }
 
 /// Whether an open failed because the program the file's type names cannot be found or the type has no program: `CO_E_APPNOTFOUND`
@@ -286,6 +322,12 @@ fn app_missing(e: &anyhow::Error) -> bool {
 
 fn is_app_missing(hr: u32) -> bool {
     matches!(hr, 0x8004_01F5 | 0x8007_0483)
+}
+
+/// The extension Windows' association lookup uses for `path`: `.txt`, or `.gitignore` for a name that is only a dotfile (issue
+/// 6187: it has its own type, not an empty one).
+fn assoc_ext(path: &Path) -> String {
+    format!(".{}", rf_core::openrules::type_ext(path).unwrap_or_default())
 }
 
 /// Whether `path` is a file of a type Windows knows nothing about: no program name, no command line and no delegate for "open"
@@ -301,7 +343,7 @@ fn no_app_opens(path: &Path) -> bool {
     if !path.is_file() {
         return false;
     }
-    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_else(|| ".".to_string());
+    let ext = assoc_ext(path);
     let ext_w = wide(&ext);
     let has = |what: ASSOCSTR| {
         let mut buf = [0u16; 1024];
@@ -355,11 +397,11 @@ fn has_class(ext: &str) -> bool {
 /// Windows' own part behind "Open with" (`OpenWith.exe`), as the registry names it for files of an unknown type.
 const CHOOSER_DELEGATE: &str = "{e44e9428-bdbc-4987-a099-40dc8fd255e7}";
 
-/// Whether the chooser may be asked for through the `openas` verb of `HKCR\Unknown` ([`explorer_chooser`]): on Windows 11, and only
-/// while that verb is still Windows' own. 360 Total Security renames its `DelegateExecute`, and the chooser then never appears
+/// Whether the chooser may be asked for through the `openas` verb of `HKCR\Unknown` ([`explorer_chooser`]): only while that verb is
+/// still Windows' own. On Windows 10 too, where `SHOpenWithDialog` was thought to offer "Always" and did not (issue 7536). 360 Total Security renames its `DelegateExecute`, and the chooser then never appears
 /// (issue 1147).
-fn windows_chooser(win11: bool, delegate: Option<&str>) -> bool {
-    win11 && delegate.is_some_and(|d| d.eq_ignore_ascii_case(CHOOSER_DELEGATE))
+fn windows_chooser(delegate: Option<&str>) -> bool {
+    delegate.is_some_and(|d| d.eq_ignore_ascii_case(CHOOSER_DELEGATE))
 }
 
 /// The chooser File Explorer shows, with "Always" beside "Just once" (issue 5177). The verb is taken from the `Unknown` class
@@ -393,9 +435,8 @@ fn explorer_chooser(path: &Path, owner: Option<windows::Win32::Foundation::HWND>
 /// it failed without a word (issue 207: "When I do a right click on a .cmd file and select open with, nothing appear"). The verb is
 /// still tried when the chooser cannot be shown at all. Cancelling the chooser is not an error.
 ///
-/// OAIF_REGISTER_EXT matches the Properties chooser. Without it the right click chooser hid the Always choice on Windows 10
-/// (issue 2528). Windows 11 leaves "Always" out of `SHOpenWithDialog` with any flags, so there File Explorer's own way comes first
-/// ([`explorer_chooser`], which returns once the chooser is up).
+/// `SHOpenWithDialog` leaves "Always" out, on Windows 11 with any flags and on Windows 10 at least on some PCs (issues 2528, 7536), so
+/// File Explorer's own way comes first ([`explorer_chooser`], which returns once the chooser is up).
 pub fn open_with(path: &Path) -> anyhow::Result<()> {
     use windows::Win32::Foundation::ERROR_CANCELLED;
     use windows::Win32::System::Registry::HKEY_CLASSES_ROOT;
@@ -404,7 +445,7 @@ pub fn open_with(path: &Path) -> anyhow::Result<()> {
     let path = crate::wide::openable_path(path)?;
     let path = path.as_path();
     let delegate = crate::bench::reg_string(HKEY_CLASSES_ROOT, r"Unknown\shell\openas\command", "DelegateExecute");
-    if windows_chooser(crate::osver::is_win11(), delegate.as_deref()) {
+    if windows_chooser(delegate.as_deref()) {
         match off_ui(|| explorer_chooser(path, None)) {
             Ok(()) => return Ok(()),
             Err(e) => log::warn!("open with: File Explorer's chooser could not be shown ({e:#}); trying SHOpenWithDialog"),
@@ -611,7 +652,7 @@ pub fn wt_arguments_for(profile: &str) -> String {
 
 /// `args` as one text that `CommandLineToArgvW`, and so Windows Terminal, reads back as the same arguments: for `ShellExecuteExW`,
 /// which takes no list. Backslashes count only before a quote, so those are doubled there and before the closing one.
-fn command_line(args: &[String]) -> String {
+pub fn command_line(args: &[String]) -> String {
     let quoted = |arg: &String| {
         if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
             return arg.clone();
@@ -797,6 +838,13 @@ fn ps_single_quoted(s: &str) -> String {
     out
 }
 
+/// The window Windows is told the question comes from. With none, or with one that is not in front, the consent prompt opens
+/// minimized, as a button on the taskbar, and with rustyfiles as the shell it is easily missed. The dock's own windows never come to
+/// the front, so it is whichever window is there now (Start's own while it is open).
+pub(crate) fn asking_window() -> windows::Win32::Foundation::HWND {
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }
+}
+
 /// Opens an elevated terminal in `dir` (Windows asks for permission: UAC): the terminal chosen in
 /// Settings, else Windows Terminal if present, else PowerShell. Declining the permission prompt is not an error.
 pub fn open_terminal_admin(dir: &Path) -> anyhow::Result<()> {
@@ -804,14 +852,26 @@ pub fn open_terminal_admin(dir: &Path) -> anyhow::Result<()> {
 }
 
 /// Starts `program` with `args` in `dir` as administrator (Windows asks for permission): the terminal add-on, when it is the
-/// terminal chosen, for "Open in terminal as administrator". A "no" at the prompt is not an error.
+/// terminal chosen, for "Open in Terminal as administrator". A "no" at the prompt is not an error.
 pub fn run_elevated(program: &Path, args: &[String], dir: &Path) -> anyhow::Result<()> {
+    run_elevated_line(program, &command_line(args), dir)
+}
+
+/// Whether a program was not started because it runs only as administrator (`ERROR_ELEVATION_REQUIRED`: its manifest, or "Run this
+/// program as an administrator" in its properties). Such a start answers with this error and asks nobody (issue 7234).
+pub fn needs_elevation(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(740)
+}
+
+/// [`run_elevated`] with the arguments as the one line the program gets.
+pub fn run_elevated_line(program: &Path, line: &str, dir: &Path) -> anyhow::Result<()> {
     off_ui(|| {
         ensure_com();
-        let (file, args, verb, cwd) = (wide(program), wide(command_line(args)), wide("runas"), wide(dir));
+        let (file, args, verb, cwd) = (wide(program), wide(line), wide("runas"), wide(dir));
         let mut info = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+            hwnd: asking_window(),
             lpVerb: PCWSTR(verb.as_ptr()),
             lpFile: PCWSTR(file.as_ptr()),
             lpParameters: PCWSTR(args.as_ptr()),
@@ -842,7 +902,12 @@ fn chosen_admin_terminal(chosen: &str, dir: &Path) -> Option<(String, String)> {
     let d = dir.to_string_lossy();
     let args = match name.as_str() {
         "powershell.exe" | "pwsh.exe" => vec!["-NoExit".into(), "-Command".into(), ps_go_to(&d)],
-        "cmd.exe" => vec!["/K".into(), "cd".into(), "/d".into(), d.into_owned()],
+        // (always in quotes: cmd reads its line itself, and an `&` in a folder's name without a space ended the `cd` and began a command)
+        // cmd puts a variable's value in for `%NAME%` even between quotes, and a value can bring quotes of its own (`%CMDCMDLINE%`): a
+        // folder so named could run a command as administrator. There is no way to write the sign there, so such a folder opens in
+        // Windows Terminal or PowerShell (reported privately).
+        "cmd.exe" if d.contains('%') => return None,
+        "cmd.exe" => return Some((chosen.to_string(), format!("/K cd /d \"{d}\""))),
         _ => terminal_dir_args(&name, &d, false),
     };
     Some((chosen.to_string(), command_line(&args)))
@@ -855,6 +920,7 @@ fn open_terminal_admin_here(dir: &Path) -> anyhow::Result<()> {
         let mut info = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+            hwnd: asking_window(),
             lpVerb: PCWSTR(verb.as_ptr()),
             lpFile: PCWSTR(file.as_ptr()),
             lpParameters: PCWSTR(args.as_ptr()),
@@ -904,7 +970,15 @@ fn open_terminal_admin_here(dir: &Path) -> anyhow::Result<()> {
 fn terminal_args(dir: &Path, profile: &str, wt_ps: bool) -> String {
     let d = wt_escaped(&dir.to_string_lossy());
     let tail = if d.ends_with('\\') { "\\" } else { "" };
-    let profile = if profile.is_empty() { String::new() } else { format!("-p \"{}\" ", wt_escaped(&profile.replace('"', ""))) };
+    // (a backslash at its end would take the closing quote with it, and the folder's words would be read as arguments: doubled, like
+    // the folder's)
+    let profile = if profile.is_empty() {
+        String::new()
+    } else {
+        let p = wt_escaped(&profile.replace('"', ""));
+        let slashes = "\\".repeat(p.len() - p.trim_end_matches('\\').len());
+        format!("-p \"{p}{slashes}\" ")
+    };
     let ps = if wt_ps && ps_misreads(&d) { format!(" \"{}\" {}", powershell().display(), wt_escaped(&powershell_args(dir))) } else { String::new() };
     format!("{profile}-d \"{d}{tail}\"{ps}")
 }
@@ -969,7 +1043,7 @@ pub fn open_with_dialog(owner: windows::Win32::Foundation::HWND, path: &Path) ->
     // Windows 11 leaves "Always" out of SHOpenWithDialog here too, so "Change" only opened the file once and set no default (the
     // user, 2026-12-23): File Explorer's own chooser first, as in `open_with` (issue 5177)
     let delegate = crate::bench::reg_string(HKEY_CLASSES_ROOT, r"Unknown\shell\openas\command", "DelegateExecute");
-    if windows_chooser(crate::osver::is_win11(), delegate.as_deref()) {
+    if windows_chooser(delegate.as_deref()) {
         match explorer_chooser(path, Some(owner)) {
             Ok(()) => return Ok(()),
             Err(e) => log::warn!("properties: File Explorer's chooser could not be shown ({e:#}); trying SHOpenWithDialog"),
@@ -1213,25 +1287,25 @@ mod tests {
         }
     }
 
-    /// Issue 3737: only a shortcut whose target is gone brings up Windows' own question, not one whose program was refused at the
-    /// consent prompt (the same answer of the shell's).
+    /// Issue 6187: a name that is only a dot and a word (`.gitignore`) asks Windows for its own type, not for an empty one.
     #[test]
-    fn a_shortcut_without_its_target_is_told_from_a_refused_one() {
-        use windows::core::{Error, HRESULT};
-        let answer = |hr: u32| anyhow::Error::new(Error::from_hresult(HRESULT(hr as i32))).context("open");
-        assert!(super::cancelled(&answer(0x8007_04C7)));
-        assert!(!super::cancelled(&answer(0x8007_0002)));
-        assert!(super::is_shortcut(Path::new(r"C:\a\App.LNK")) && !super::is_shortcut(Path::new(r"C:\a\lnk")));
-        let dir = std::env::temp_dir().join(format!("rf-missing-shortcut-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (target, link) = (dir.join("target.txt"), dir.join("a.lnk"));
-        std::fs::write(&target, "x").unwrap();
-        crate::shortcut::create(&link, &target).unwrap();
-        assert!(!super::target_is_gone(&link), "the target is there");
-        std::fs::remove_file(&target).unwrap();
-        assert!(super::target_is_gone(&link), "the target was deleted");
-        assert!(!super::target_is_gone(&dir.join("none.lnk")), "a shortcut that cannot be read says nothing");
-        let _ = std::fs::remove_dir_all(&dir);
+    fn a_dotfile_is_looked_up_by_its_own_extension() {
+        assert_eq!(super::assoc_ext(Path::new(r"C:\x\notes.txt")), ".txt");
+        assert_eq!(super::assoc_ext(Path::new(r"C:\x\.gitignore")), ".gitignore");
+        assert_eq!(super::assoc_ext(Path::new(r"C:\x\README")), ".");
+    }
+
+    /// Issue 5595: only what SmartScreen can ask about lets the shell show its own window on a plain open; a plain
+    /// document keeps SEE_MASK_FLAG_NO_UI, so a missing program is not said twice (issue 1520).
+    #[test]
+    fn only_what_smartscreen_asks_about_lets_the_shell_show_a_window() {
+        for p in [r"C:\x\setup.exe", r"C:\x\run.BAT", r"C:\x\tool.msi", r"C:\x\link.lnk", r"C:\x\a.ps1", r"C:\x\a.js"] {
+            assert!(super::shell_may_ask(Path::new(p), false), "{p}");
+        }
+        assert!(super::shell_may_ask(Path::new(r"C:\x\photo.jpg"), true), "a downloaded file");
+        for p in [r"C:\x\photo.jpg", r"C:\x\notes.txt", r"C:\x\archive.zip", r"C:\x\noext"] {
+            assert!(!super::shell_may_ask(Path::new(p), false), "{p}");
+        }
     }
 
     /// Issue 1520: "no application" from a type whose program is gone leads to the chooser; other failures stay errors.
@@ -1249,11 +1323,10 @@ mod tests {
     #[test]
     fn windows_own_chooser_is_used_only_while_nothing_replaced_it() {
         let own = "{e44e9428-bdbc-4987-a099-40dc8fd255e7}";
-        assert!(super::windows_chooser(true, Some(own)));
-        assert!(super::windows_chooser(true, Some(&own.to_uppercase())), "a CLSID is the same in capitals");
-        assert!(!super::windows_chooser(true, None), "360 Total Security renames the value (issue 1147)");
-        assert!(!super::windows_chooser(true, Some("{00000000-0000-0000-0000-000000000000}")), "another program's");
-        assert!(!super::windows_chooser(false, Some(own)), "Windows 10 has \"Always\" in SHOpenWithDialog (issue 2528)");
+        assert!(super::windows_chooser(Some(own)));
+        assert!(super::windows_chooser(Some(&own.to_uppercase())), "a CLSID is the same in capitals");
+        assert!(!super::windows_chooser(None), "360 Total Security renames the value (issue 1147)");
+        assert!(!super::windows_chooser(Some("{00000000-0000-0000-0000-000000000000}")), "another program's");
     }
 
     /// Issue 1147: a type nothing opens is told from one a program (a Store app too) opens, without Windows' fallback.
@@ -1267,6 +1340,10 @@ mod tests {
         std::fs::write(&text, b"x").unwrap();
         assert!(super::no_app_opens(&unknown));
         assert!(!super::no_app_opens(&text), "Notepad opens .txt on every Windows");
+        // a name that is only an extension is of that type for Windows (".gitignore", issue 6187)
+        let dot = dir.join(".txt");
+        std::fs::write(&dot, b"x").unwrap();
+        assert!(!super::no_app_opens(&dot), "a file named .txt is a text file");
         // a program runs itself and a shortcut opens its target: neither is a type nothing opens (the 1.1.3 test package showed
         // "Pick an app" for an .exe)
         for name in ["a.exe", "a.bat", "a.cmd", "a.lnk", "a.cpl"] {
@@ -1405,6 +1482,13 @@ mod wt_argument_tests {
         commands
     }
 
+    #[test]
+    fn a_profile_that_ends_in_a_backslash_stays_one_argument() {
+        for p in ["x\\", "x\\\\", "two words\\", "x"] {
+            assert_eq!(argv(&super::terminal_args(std::path::Path::new(r"C:\My Folder"), p, false)), ["-p", p, "-d", r"C:\My Folder"]);
+        }
+    }
+
     fn opened(text: &str, dir: &str) -> Vec<Vec<String>> {
         terminal_reads(&command_line(&wt_custom_args(&argv(text), dir, &|| false)))
     }
@@ -1528,6 +1612,9 @@ mod terminal_tests {
             Some((r"C:\Tools\inalterm.exe".into(), r#"--cwd "C:\work dir""#.into()))
         );
         assert_eq!(super::chosen_admin_terminal("cmd.exe", dir).map(|(_, a)| a), Some(r#"/K cd /d "C:\work dir""#.into()));
+        assert_eq!(super::chosen_admin_terminal("cmd", std::path::Path::new(r"C:\a&calc")).map(|(_, a)| a), Some(r#"/K cd /d "C:\a&calc""#.into()), "a name is never a command");
+        assert!(super::chosen_admin_terminal("cmd.exe", std::path::Path::new(r"C:\%CMDCMDLINE%&calc&")).is_none(), "nor is a variable in it");
+        assert!(super::chosen_admin_terminal("pwsh.exe", std::path::Path::new(r"C:\100%")).is_some());
         assert!(super::chosen_admin_terminal("", dir).is_none());
         assert!(super::chosen_admin_terminal("wt.exe", dir).is_none());
     }
@@ -1569,6 +1656,46 @@ mod terminal_tests {
 
 #[cfg(test)]
 mod recent_tests {
+    use super::{SAME_NAME_LINKS, recent_link_path, write_recent_link};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn a_recent_shortcut_takes_the_first_name_that_is_free_or_its_own() {
+        let (dir, target) = (Path::new(r"C:\recent"), Path::new(r"C:\work\plan.pdf"));
+        let at = |taken: &'static [(&'static str, &'static str)], target: &Path| {
+            recent_link_path(dir, target, move |l| taken.iter().find(|(n, _)| l == dir.join(n)).map(|(_, t)| PathBuf::from(t)))
+        };
+        assert_eq!(at(&[], target), dir.join("plan.pdf.lnk"));
+        assert_eq!(at(&[("plan.pdf.lnk", r"c:\WORK\plan.pdf")], target), dir.join("plan.pdf.lnk"), "its own shortcut is used again");
+        assert_eq!(at(&[("plan.pdf.lnk", r"D:\old\plan.pdf")], target), dir.join("plan.pdf (2).lnk"), "another file of that name keeps its own");
+        assert_eq!(at(&[], Path::new(r"D:\")), dir.join("D.lnk"));
+        assert_eq!(recent_link_path(dir, target, |_| Some(PathBuf::from(r"D:\other"))), dir.join("plan.pdf.lnk"), "never without an end");
+        assert!(SAME_NAME_LINKS > 1);
+    }
+
+    /// The shortcuts as they are on the disk, in a folder of the test's own.
+    #[test]
+    fn recent_shortcuts_point_at_their_files_and_one_opened_again_is_not_doubled() {
+        let root = std::env::temp_dir().join(format!("rf-recent-links-{}", std::process::id()));
+        let (recent, a, b) = (root.join("recent"), root.join("a"), root.join("b"));
+        for d in [&recent, &a, &b] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let (one, two) = (a.join("plan çizim.pdf"), b.join("plan çizim.pdf"));
+        std::fs::write(&one, "1").unwrap();
+        std::fs::write(&two, "2").unwrap();
+        for f in [&one, &two, &one] {
+            write_recent_link(&recent, f).unwrap();
+        }
+        let first = crate::shortcut::resolve(&recent.join("plan çizim.pdf.lnk")).unwrap().target;
+        let second = crate::shortcut::resolve(&recent.join("plan çizim.pdf (2).lnk")).unwrap().target;
+        let count = std::fs::read_dir(&recent).unwrap().count();
+        // (the temporary folder can be given with a short name, as on GitHub's machines)
+        let long = crate::wide::long_names(&[one, two]);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!((vec![first, second], count), (long, 2));
+    }
+
     /// Live: one shortcut is written to this PC's recent items and taken out again. Windows leaves out files in the temporary
     /// folder, so the file stands beside the test program.
     #[test]

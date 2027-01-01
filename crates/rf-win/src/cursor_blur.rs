@@ -51,6 +51,8 @@ pub struct Params {
     pub blur: bool,
     /// Shake to find: the pointer grows while the mouse is shaken, as on a Mac (see [`Shake`]; the user, 2026-12-13: "it gets lost").
     pub shake: bool,
+    /// How many times its size the shaken pointer grows to, in tenths ([`MIN_SHAKE_SIZE`]-[`MAX_SHAKE_SIZE`]; issue 7057).
+    pub shake_size: u8,
 }
 
 impl Default for Params {
@@ -58,7 +60,7 @@ impl Default for Params {
     /// A short trail of dense copies reads as blur, a long one of fading copies as other pointers following. (35 % was tried, at the
     /// user's word; with the pointer hidden they wanted it "as visible as the mod's", 2026-12-13.)
     fn default() -> Self {
-        Params { opacity: 50, length: 25, min_speed: 29, hide: true, hide_speed: 30, blur: true, shake: false }
+        Params { opacity: 50, length: 25, min_speed: 29, hide: true, hide_speed: 30, blur: true, shake: false, shake_size: SHAKE_SIZE }
     }
 }
 
@@ -66,15 +68,21 @@ impl Params {
     /// The line the parent writes on the helper's stdin (without the newline).
     pub fn line(&self) -> String {
         format!(
-            "opacity={} length={} minspeed={} hide={} hidespeed={} blur={} shake={}",
+            "opacity={} length={} minspeed={} hide={} hidespeed={} blur={} shake={} shakesize={}",
             self.opacity,
             self.length,
             self.min_speed,
             u8::from(self.hide),
             self.hide_speed,
             u8::from(self.blur),
-            u8::from(self.shake)
+            u8::from(self.shake),
+            self.shake_size
         )
+    }
+
+    /// How many times its size the shaken pointer grows to.
+    fn shake_scale(&self) -> f32 {
+        f32::from(self.shake_size) / 10.0
     }
 
     /// The settings of one stdin line, on top of `base`: words that are not `key=number` of a known key are ignored and numbers out
@@ -93,6 +101,7 @@ impl Params {
                 "hidespeed" => p.hide_speed = n.clamp(10, 120),
                 "blur" => p.blur = n != 0,
                 "shake" => p.shake = n != 0,
+                "shakesize" => p.shake_size = n.clamp(MIN_SHAKE_SIZE, MAX_SHAKE_SIZE),
                 _ => {}
             }
         }
@@ -107,6 +116,7 @@ impl Params {
             | (u64::from(self.hide_speed) << 32)
             | (u64::from(self.blur) << 40)
             | (u64::from(self.shake) << 41)
+            | (u64::from(self.shake_size) << 48)
     }
 
     fn unpack(v: u64) -> Params {
@@ -118,6 +128,7 @@ impl Params {
             hide_speed: (v >> 32) as u8,
             blur: (v >> 40) & 1 != 0,
             shake: (v >> 41) & 1 != 0,
+            shake_size: (v >> 48) as u8,
         }
     }
 }
@@ -269,6 +280,11 @@ impl Trail {
             if d < 0.5 {
                 continue;
             }
+            // the places the pointer was seen at before and after this piece (a frame between two of the mouse's reports sees it where
+            // it was, so the same place can stand several times in a row)
+            let newer = self.pts[..i - 1].iter().rev().find(|&&p| p != (ax, ay)).copied();
+            let older = self.pts[i + 1..].iter().find(|&&p| p != (bx, by)).copied();
+            let curve = Curve::new(newer, (ax, ay), (bx, by), older);
             let k = ((d / step) as usize).max(1);
             for c in 0..k {
                 if out.len() >= 2 * max {
@@ -284,11 +300,46 @@ impl Trail {
                 if a * 255.0 < 0.5 {
                     continue;
                 }
-                out.push(Ghost { x: ax + (bx - ax) * t, y: ay + (by - ay) * t, a });
+                let (x, y) = curve.at(t);
+                out.push(Ghost { x, y, a });
             }
         }
         // made newest first; blended oldest first, the newest on top
         out.reverse();
+    }
+}
+
+/// The way between two places the pointer was seen at: a curve through them that also follows the places before and after, so a fast
+/// circle is drawn round and not as a polygon with a corner at every report (issue 7056). A centripetal Catmull-Rom spline: it goes
+/// through every place, and with unevenly spaced ones it makes no loop or cusp, as the uniform one does. Places on a straight line
+/// stay on that line.
+struct Curve {
+    a: (f32, f32),
+    b: (f32, f32),
+    /// The direction and speed at `a` and at `b`.
+    ma: (f32, f32),
+    mb: (f32, f32),
+}
+
+impl Curve {
+    /// From `a` to `b`, which differ; `before` and `after` are their neighbours, None at an end of the path (it runs on straight there).
+    fn new(before: Option<(f32, f32)>, a: (f32, f32), b: (f32, f32), after: Option<(f32, f32)>) -> Self {
+        let before = before.unwrap_or((2.0 * a.0 - b.0, 2.0 * a.1 - b.1));
+        let after = after.unwrap_or((2.0 * b.0 - a.0, 2.0 * b.1 - a.1));
+        let knot = |p: (f32, f32), q: (f32, f32)| (q.0 - p.0).hypot(q.1 - p.1).sqrt().max(1e-3);
+        let (k0, k1, k2) = (knot(before, a), knot(a, b), knot(b, after));
+        let ma = |p: f32, a: f32, b: f32| k1 * ((a - p) / k0 - (b - p) / (k0 + k1)) + (b - a);
+        let mb = |a: f32, b: f32, n: f32| (b - a) + k1 * ((n - b) / k2 - (n - a) / (k1 + k2));
+        Curve { a, b, ma: (ma(before.0, a.0, b.0), ma(before.1, a.1, b.1)), mb: (mb(a.0, b.0, after.0), mb(a.1, b.1, after.1)) }
+    }
+
+    /// The place `t` (0-1) of the way from `a` to `b`.
+    fn at(&self, t: f32) -> (f32, f32) {
+        let (t2, t3) = (t * t, t * t * t);
+        let (ha, hb) = (2.0 * t3 - 3.0 * t2 + 1.0, 3.0 * t2 - 2.0 * t3);
+        let (da, db) = (t3 - 2.0 * t2 + t, t3 - t2);
+        let one = |a: f32, ma: f32, b: f32, mb: f32| ha * a + da * ma + hb * b + db * mb;
+        (one(self.a.0, self.ma.0, self.b.0, self.mb.0), one(self.a.1, self.ma.1, self.b.1, self.mb.1))
     }
 }
 
@@ -398,16 +449,97 @@ impl Shake {
     }
 }
 
-/// How many times its size the pointer grows to while shaken.
-pub const SHAKE_SCALE: f32 = 3.5;
+/// One pointer shape's picture, and the run of movement it was read in.
+struct Shape {
+    key: isize,
+    run: u32,
+    img: CursorImage,
+}
 
-/// The pointer's size while it is shaken, on a spring (the user asked for one, 2026-12-13): it springs up past [`SHAKE_SCALE`] and settles
+/// The pictures of the pointer shapes seen so far, by the pointer's handle, and the one being drawn. While the real pointers are
+/// invisible a new shape cannot be read, but one seen before (the text cursor, the hand) is still drawn as itself.
+///
+/// A picture is good for one run of movement, not for good: when the user picks other pointers, Windows changes the picture under the
+/// standard pointer's handle and keeps the handle. Kept by handle alone, the blur stayed the old pointer until the helper started
+/// again (LQuatre/rustycursor#2).
+#[derive(Default)]
+pub struct Shapes {
+    now: Option<Shape>,
+    /// The others, at most `MAX`.
+    seen: Vec<Shape>,
+    run: u32,
+}
+
+impl Shapes {
+    const MAX: usize = 16;
+
+    /// A new run of movement: every shape is read again when it is next drawn.
+    pub fn new_run(&mut self) {
+        self.run = self.run.wrapping_add(1);
+    }
+
+    /// Makes the pointer `key` the one being drawn; `read` takes its picture.
+    pub fn pick(&mut self, key: isize, read: impl FnOnce() -> Option<CursorImage>) {
+        if self.now.as_ref().is_some_and(|s| s.key == key && s.run == self.run) {
+            return;
+        }
+        let known = match self.seen.iter().position(|s| s.key == key) {
+            Some(i) => Some(self.seen.swap_remove(i)),
+            None => self.now.take_if(|s| s.key == key),
+        };
+        let img = match known {
+            Some(s) if s.run == self.run => Some(s.img),
+            // One that reads as nothing is our own invisible pointer (a shape first seen while hiding): its last picture goes on being
+            // drawn, or, for a shape never seen, the last one drawn.
+            known => read().filter(|img| img.visible().is_some()).or(known.map(|s| s.img)),
+        };
+        let Some(img) = img else { return };
+        if let Some(old) = self.now.replace(Shape { key, run: self.run, img }) {
+            if self.seen.len() >= Self::MAX {
+                self.seen.remove(0);
+            }
+            self.seen.push(old);
+        }
+    }
+
+    /// Windows shows the pointer `f` times as large as before: it went to a monitor with another scale, or the pointer size was changed
+    /// in Windows' settings. The pictures are read again. While the real pointers are invisible they cannot be, and a blur that runs on
+    /// from one monitor to the next still needs the new size.
+    pub fn rescale(&mut self, f: f32) {
+        for s in self.now.iter_mut().chain(&mut self.seen).filter(|s| !s.img.fixed) {
+            let mut img = CursorImage::default();
+            resample(&s.img, f, &mut img);
+            s.img = img;
+        }
+        self.new_run();
+    }
+
+    /// The picture being drawn, whichever pointer it is of.
+    pub fn picture(&self) -> Option<&CursorImage> {
+        self.now.as_ref().map(|s| &s.img)
+    }
+
+    /// Whether the picture being drawn is of `key`.
+    pub fn is(&self, key: isize) -> bool {
+        self.now.as_ref().is_some_and(|s| s.key == key)
+    }
+}
+
+/// How many times its size the pointer grows to while shaken, in tenths, unless Settings says otherwise.
+pub const SHAKE_SIZE: u8 = 35;
+/// The least and the most of it. Past 8 times the picture gets soft (the Windows scheme's largest image is 128 px), and a frame costs
+/// more with its area: about 3 ms for a picture of 400 x 400 px, 18 ms for one of 1000 x 1000. A large pointer size in Windows gets there,
+/// and the shaken pointer then moves at fewer frames than the screen shows.
+pub const MIN_SHAKE_SIZE: u8 = 20;
+pub const MAX_SHAKE_SIZE: u8 = 80;
+
+/// The pointer's size while it is shaken, on a spring (the user asked for one, 2026-12-13): it springs up past the size asked for and settles
 /// there while the shaking goes on and for `HOLD` after, then springs back, dipping a little under its size before it settles.
 pub struct Grow {
     scale: f32,
     /// How fast the scale changes now, a second.
     speed: f32,
-    /// Where the spring pulls: `SHAKE_SCALE` or 1.
+    /// Where the spring pulls: the grown size or 1.
     target: f32,
     calm: f32,
 }
@@ -424,12 +556,16 @@ impl Grow {
     /// settles in a quarter of a second; less damping wobbled, more lost the spring.
     const STIFF: f32 = 260.0;
     const DAMP: f32 = 19.3;
+    /// The least it dips to on the way back. The dip is a tenth of the way: a quarter of the pointer from 3.5 times its size, but
+    /// from 8 times it would leave a third of the pointer.
+    const DIP: f32 = 0.75;
 
-    pub fn step(&mut self, dt: f32, shaking: bool) -> f32 {
+    /// One frame of `dt` seconds; `size` is how many times its size a shaken pointer grows to.
+    pub fn step(&mut self, dt: f32, shaking: bool, size: f32) -> f32 {
         let dt = dt.clamp(0.0, 0.1);
         if shaking {
             self.calm = 0.0;
-            self.target = SHAKE_SCALE;
+            self.target = size;
         } else {
             self.calm += dt;
             if self.calm > Self::HOLD {
@@ -448,7 +584,7 @@ impl Grow {
             self.scale = 1.0;
             self.speed = 0.0;
         }
-        self.scale
+        self.scale.max(Self::DIP)
     }
 
     /// Not at rest at its own size: grown, growing, or springing back.
@@ -464,6 +600,12 @@ pub fn picture_factor(loaded_w: i32, own_w: i32) -> f32 {
     loaded_w as f32 / own_w.max(1) as f32
 }
 
+/// How wide Windows shows a standard pointer (issue 7728). `metric` is its width for the monitor's scale, which goes in steps (32 px at
+/// 125 %, 48 at 175 %), so the scale itself would give a wrong size. `base` is the pointer size of the user's settings, 32 unless changed.
+pub fn shown_width(metric: i32, base: u32) -> f32 {
+    metric.max(1) as f32 * base as f32 / 32.0
+}
+
 /// `src` scaled by `f` into `out` (bilinear; premultiplied pixels stay premultiplied), the hotspot with it. `out`'s buffer is reused.
 pub fn resample(src: &CursorImage, f: f32, out: &mut CursorImage) {
     let f = f.max(0.01);
@@ -472,6 +614,8 @@ pub fn resample(src: &CursorImage, f: f32, out: &mut CursorImage) {
     out.h = h;
     out.hot_x = (src.hot_x as f32 * f).round() as i32;
     out.hot_y = (src.hot_y as f32 * f).round() as i32;
+    out.full_w = src.full_w * f;
+    out.fixed = src.fixed;
     out.px.clear();
     out.px.resize(w * h, 0);
     if src.w == 0 || src.h == 0 {
@@ -505,6 +649,10 @@ pub struct CursorImage {
     pub h: usize,
     pub hot_x: i32,
     pub hot_y: i32,
+    /// How wide the pointer is with the empty edges `cropped` cuts off.
+    pub full_w: f32,
+    /// Windows shows it at this size whatever the monitor's scale and the pointer size setting (see `icon_info`).
+    pub fixed: bool,
     pub px: Vec<u32>,
 }
 
@@ -530,7 +678,7 @@ impl CursorImage {
         for y in t..b {
             px.extend_from_slice(&self.px[y * self.w + l..y * self.w + r]);
         }
-        CursorImage { w, h, hot_x: self.hot_x - l as i32, hot_y: self.hot_y - t as i32, px }
+        CursorImage { w, h, hot_x: self.hot_x - l as i32, hot_y: self.hot_y - t as i32, px, ..self }
     }
 }
 
@@ -657,14 +805,14 @@ mod win {
         MONITORINFO, MonitorFromPoint, MonitorFromWindow, SelectObject,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext};
+    use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForSystem, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext};
     use windows::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_INPUTSINK, RIDEV_REMOVE, RegisterRawInputDevices};
     use windows::Win32::UI::Shell::{QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
     use windows::Win32::UI::WindowsAndMessaging::{
         CURSOR_SHOWING, CURSORINFO, CreateWindowExW, DI_NORMAL, DefWindowProcW, DispatchMessageW, DrawIconEx, GetClipCursor, GetCursorInfo,
-        GetDesktopWindow, GetForegroundWindow, GetIconInfo, GetMessageW, GetShellWindow, GetSystemMetrics, GetWindowRect, HCURSOR, HICON,
-        HWND_MESSAGE, HWND_TOPMOST, ICONINFO, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT, RegisterClassExW,
-        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_SETCURSORS, SW_HIDE, SW_SHOWNOACTIVATE,
+        GetDesktopWindow, GetForegroundWindow, GetIconInfoExW, GetMessageW, GetShellWindow, GetSystemMetrics, GetWindowRect, HCURSOR, HICON,
+        HWND_MESSAGE, HWND_TOPMOST, ICONINFOEXW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT, RegisterClassExW,
+        SM_CXCURSOR, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_SETCURSORS, SW_HIDE, SW_SHOWNOACTIVATE,
         SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SYSTEM_CURSOR_ID, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, CreateCursor, DestroyCursor,
         SetSystemCursor, SetWindowPos, ShowWindow, SystemParametersInfoW, ULW_ALPHA, UpdateLayeredWindow, WM_INPUT, WM_QUIT, WNDCLASSEXW, WS_EX_LAYERED,
         WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
@@ -829,21 +977,18 @@ mod win {
         trail: Trail,
         copies: Vec<Ghost>,
         placed: Vec<Placed>,
-        /// The picture being drawn and the pointer it is of.
-        cursor: Option<(isize, CursorImage)>,
-        /// Pictures of the shapes seen so far: while the real pointers are invisible a new shape cannot be read, but one seen before
-        /// (the text cursor, the hand) is still drawn as itself. At most `MAX_SHAPES`.
-        shapes: Vec<(isize, CursorImage)>,
+        shapes: Shapes,
         canvas: Canvas,
         shake: Shake,
         grow: Grow,
+        /// How many times the size `GetIconInfo` gives the pointer is shown at now: that size is for the scale this process started with,
+        /// whatever the monitor's scale and the pointer size of the user's settings (issue 7728).
+        shown_at: f32,
         /// The picture of the shape being shaken, taken `.2` times its size (sharper than the small one scaled up), and its pointer.
         big: Option<(isize, CursorImage, f32)>,
         /// `big` at the size of this frame.
         scaled: CursorImage,
     }
-
-    const MAX_SHAPES: usize = 16;
 
     impl Helper {
         fn new() -> Option<Helper> {
@@ -862,7 +1007,7 @@ mod win {
                 // clicks fall through (TRANSPARENT), never takes the focus or a taskbar button, above ordinary windows
                 let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
                 let win = CreateWindowExW(ex, class, w!(""), WS_POPUP, 0, 0, 1, 1, None, None, Some(hinst.into()), None).ok()?;
-                let h = Helper { sink, win, shown: false, trail: Trail::default(), copies: Vec::with_capacity(MAX_COPIES), placed: Vec::with_capacity(MAX_COPIES), cursor: None, shapes: Vec::new(), canvas: Canvas::default(), shake: Shake::default(), grow: Grow::default(), big: None, scaled: CursorImage::default() };
+                let h = Helper { sink, win, shown: false, trail: Trail::default(), copies: Vec::with_capacity(MAX_COPIES), placed: Vec::with_capacity(MAX_COPIES), shapes: Shapes::default(), canvas: Canvas::default(), shake: Shake::default(), grow: Grow::default(), shown_at: 1.0, big: None, scaled: CursorImage::default() };
                 h.listen(true).then_some(h)
             }
         }
@@ -922,6 +1067,10 @@ mod win {
             // (a run starts only after `QUIET` without input, or after a pause: the last path is from long ago)
             self.trail.reset();
             self.shake.reset();
+            // (the user may have picked other pointers since)
+            self.shapes.new_run();
+            self.big = None;
+            let base = pointer_base_size();
             unsafe {
                 let _ = SetWindowPos(self.win, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
@@ -953,14 +1102,20 @@ mod win {
                 } else {
                     let pos = (ci.ptScreenPos.x, ci.ptScreenPos.y);
                     let dpi = monitor_dpi(ci.ptScreenPos);
+                    let width = shown_width(pointer_metric(dpi), base);
+                    let shown_at = width / pointer_metric(unsafe { GetDpiForSystem() }).max(1) as f32;
+                    if shown_at != self.shown_at {
+                        self.shapes.rescale(shown_at / self.shown_at);
+                        self.shown_at = shown_at;
+                    }
                     let fast = self.trail.step(pos, dt, threshold_px_per_s(f32::from(p.min_speed), dpi), p.length);
                     let shaking = p.shake && self.shake.step(pos, dt, dpi);
-                    let scale = self.grow.step(dt, shaking);
+                    let scale = self.grow.step(dt, shaking, p.shake_scale());
                     if self.grow.active() {
                         // Shaken: the real pointer hidden and drawn big in its place, until it has shrunk back. The big picture is taken
                         // while the real pointer still shows (from the invisible one it could not be).
                         if !HIDDEN.load(Ordering::Relaxed) && self.big.as_ref().is_none_or(|(k, _, _)| *k != ci.hCursor.0 as isize) {
-                            self.big = big_picture(ci.hCursor).map(|(img, k)| (ci.hCursor.0 as isize, img, k));
+                            self.big = big_picture(ci.hCursor, p.shake_scale(), shown_at).map(|(img, k)| (ci.hCursor.0 as isize, img, k));
                         }
                         want_hidden(self.big.is_some());
                         if !(HIDDEN.load(Ordering::Relaxed) && self.draw_big(pos, scale)) {
@@ -974,17 +1129,19 @@ mod win {
                         }
                         continue;
                     }
-                    // Hidden only while a blur of this very shape is drawn (`ready`), so the pointer never disappears; a hidden pointer
-                    // always gets its blur, whatever the start speed.
-                    let hide = p.blur
-                        && p.hide
-                        && p.opacity > 0
-                        // (once hidden, the shape's handle may read differently; the picture drawn is the last real one)
-                        && (HIDDEN.load(Ordering::Relaxed) || self.ready(ci.hCursor))
-                        && self.trail.hide_wanted(HIDDEN.load(Ordering::Relaxed), threshold_px_per_s(f32::from(p.hide_speed), dpi));
+                    let hidden = HIDDEN.load(Ordering::Relaxed);
+                    let blur = p.blur && p.opacity > 0;
+                    let hide = blur && p.hide && self.trail.hide_wanted(hidden, threshold_px_per_s(f32::from(p.hide_speed), dpi));
+                    // The shape's picture before the pointer is hidden: from the invisible one it could not be taken.
+                    if blur && (fast || hide) {
+                        self.shapes.pick(ci.hCursor.0 as isize, || capture(ci.hCursor, shown_at));
+                    }
+                    // Hidden only while a blur of this very shape is drawn, so the pointer never disappears; a hidden pointer always gets
+                    // its blur, whatever the start speed. (Once hidden, the shape's handle may read differently; the picture drawn is the
+                    // last real one.)
+                    let hide = hide && (hidden || self.shapes.is(ci.hCursor.0 as isize));
                     want_hidden(hide);
-                    let draw = p.blur && (fast || hide) && p.opacity > 0;
-                    if !(draw && self.draw(ci.hCursor, dpi, p)) {
+                    if !(blur && (fast || hide) && self.draw(p)) {
                         want_hidden(false);
                         self.hide();
                         if !self.trail.visible() && last_input.elapsed() >= QUIET {
@@ -1016,7 +1173,10 @@ mod win {
         /// The shaken pointer, `scale` times its size, solid, its hotspot at `pos`.
         fn draw_big(&mut self, pos: (i32, i32), scale: f32) -> bool {
             let Some((_, big, k)) = &self.big else { return false };
-            resample(big, scale / k, &mut self.scaled);
+            // (a pointer that is large already must still fit the window's largest box: past it, nothing would be drawn)
+            let shown_at = if big.fixed { 1.0 } else { self.shown_at };
+            let f = (scale * shown_at / k).min(MAX_BOX as f32 / big.w.max(big.h).max(1) as f32);
+            resample(big, f, &mut self.scaled);
             self.copies.clear();
             self.copies.push(Ghost { x: pos.0 as f32, y: pos.1 as f32, a: 1.0 });
             let Some(rect) = layout(&self.copies, &self.scaled, MAX_BOX, 1.0, &mut self.placed) else { return false };
@@ -1025,35 +1185,12 @@ mod win {
             self.present(rect)
         }
 
-        /// Whether the blur has the picture of this shape (and may hide the real pointer).
-        fn ready(&self, cursor: HCURSOR) -> bool {
-            self.cursor.as_ref().is_some_and(|(k, _)| *k == cursor.0 as isize)
-        }
-
-        fn draw(&mut self, cursor: HCURSOR, dpi: u32, p: Params) -> bool {
-            let key = cursor.0 as isize;
-            if self.cursor.as_ref().is_none_or(|(k, _)| *k != key) {
-                // a new shape (or the first): read its picture once, not every frame. One that reads as nothing is our own invisible
-                // pointer (a shape first seen while hiding): the last picture goes on being drawn.
-                if let Some(i) = self.shapes.iter().position(|(k, _)| *k == key) {
-                    let (k, img) = self.shapes.swap_remove(i);
-                    if let Some(old) = self.cursor.replace((k, img)) {
-                        self.shapes.push(old);
-                    }
-                } else if let Some(img) = capture(cursor).filter(|img| img.px.iter().any(|&px| px >> 24 != 0)) {
-                    if let Some(old) = self.cursor.replace((key, img)) {
-                        if self.shapes.len() >= MAX_SHAPES {
-                            self.shapes.remove(0);
-                        }
-                        self.shapes.push(old);
-                    }
-                }
-            }
-            let Some((_, img)) = &self.cursor else { return false };
+        fn draw(&mut self, p: Params) -> bool {
+            let Some(img) = self.shapes.picture() else { return false };
             // Dense copies whose strength follows their age (Trail::copies). Two looks were turned down on 2026-12-13: a copy each 6 px
             // fading evenly ("other pointers following this one"), and very faint copies each 1.5 px over 150 ms (a smear, "not blur").
-            // One copy covers about 10 px of travel at 100 % (a 32 px pointer's shape), more on scaled screens.
-            let cover = 10.0 * dpi as f32 / 96.0;
+            // One copy covers about 10 px of travel when the pointer is 32 px wide, more when it is shown larger.
+            let cover = 10.0 * img.full_w / 32.0;
             let window = f32::from(p.length) / 1000.0;
             let peak = f32::from(p.opacity) / 100.0 * self.trail.fade();
             // While the real pointer is hidden the trail's head is stronger (HEAD_STRENGTH, fading into the blur), so the pointer is the
@@ -1140,6 +1277,16 @@ mod win {
             }
         }
         x
+    }
+
+    /// The width Windows gives the standard pointers on a monitor of `dpi`, before the pointer size of the user's settings.
+    fn pointer_metric(dpi: u32) -> i32 {
+        unsafe { GetSystemMetricsForDpi(SM_CXCURSOR, dpi) }
+    }
+
+    /// The pointer size of the user's settings (Accessibility › Mouse pointer): 32 unless changed.
+    fn pointer_base_size() -> u32 {
+        windows_registry::CURRENT_USER.open(r"Control Panel\Cursors").and_then(|k| k.get_u32("CursorBaseSize")).ok().filter(|&n| n > 0).unwrap_or(32)
     }
 
     /// No trail now: a full-screen game or video, a presentation (Windows' own answer), or a program that covers its monitor and has
@@ -1270,9 +1417,11 @@ mod win {
         }
     }
 
-    /// The pointer's picture as it is drawn now (an animated pointer's current frame), premultiplied, with its hotspot.
-    fn capture(cursor: HCURSOR) -> Option<CursorImage> {
-        capture_at(cursor, 1).map(|(img, _)| img)
+    /// The pointer's picture as it is drawn now (an animated pointer's current frame), premultiplied, with its hotspot, at the size
+    /// Windows shows it.
+    fn capture(cursor: HCURSOR, shown_at: f32) -> Option<CursorImage> {
+        let (.., fixed) = icon_info(cursor)?;
+        capture_at(cursor, if fixed { 1.0 } else { shown_at }).map(|(img, _)| img)
     }
 
     /// Windows' standard pointers and their names in the user's scheme (`HKCU\Control Panel\Cursors`).
@@ -1296,44 +1445,54 @@ mod win {
         (32672, "Person"),
     ];
 
-    /// The file the user's scheme has for `cursor`, when it is one of Windows' standard pointers (the shared handle every program
-    /// gets for it) and the scheme names a file for it.
+    /// The scheme's name for `cursor`, when it is one of Windows' standard pointers (the shared handle every program gets for it).
+    fn standard_name(cursor: HCURSOR) -> Option<&'static str> {
+        SCHEME.iter().find(|(id, _)| unsafe { LoadCursorW(None, PCWSTR(usize::from(*id) as *const u16)) }.is_ok_and(|c| c == cursor)).map(|(_, name)| *name)
+    }
+
+    /// The file the user's scheme has for `cursor`, when it is a standard pointer and the scheme names a file for it.
     fn scheme_file(cursor: HCURSOR) -> Option<String> {
-        let (_, name) = SCHEME.iter().find(|(id, _)| unsafe { LoadCursorW(None, PCWSTR(usize::from(*id) as *const u16)) }.is_ok_and(|c| c == cursor))?;
+        let name = standard_name(cursor)?;
         crate::bench::reg_string(HKEY_CURRENT_USER, r"Control Panel\Cursors", name).filter(|p| !p.trim().is_empty())
     }
 
     /// The shaken pointer's picture at its full grown size, and how many times the pointer's own size it is. Windows has no vector
     /// pointers, but a pointer file holds several sizes (the Windows scheme's: 32 to 128 px), so the file of the user's scheme is loaded
     /// again at the grown size: the 128 px image drawn down to 112 is sharp where the 32 px one scaled up was soft (the user asked for
-    /// it "vector", 2026-12-13). A pointer of a program's own, or one with no file, is drawn four times its size by Windows instead.
-    fn big_picture(cursor: HCURSOR) -> Option<(CursorImage, f32)> {
+    /// it "vector", 2026-12-13). A pointer of a program's own, or one with no file, is drawn at least four times its size by Windows instead.
+    fn big_picture(cursor: HCURSOR, scale: f32, shown_at: f32) -> Option<(CursorImage, f32)> {
+        // Pointer files hold images of up to 256 px; a larger picture is that one scaled up, and `resample` does that every frame anyway.
+        const LARGEST: f32 = 256.0;
         let seen = |img: &CursorImage| img.px.iter().any(|&px| px >> 24 != 0);
-        let (w, _, _, _) = icon_info(cursor)?;
-        let size = ((w as f32 * SHAKE_SCALE).round() as i32).clamp(1, 256);
+        let (w, h, _, _, fixed) = icon_info(cursor)?;
+        let scale = if fixed { scale } else { scale * shown_at };
+        let size = (w as f32 * scale).round().clamp(1.0, LARGEST) as i32;
         if let Some(path) = scheme_file(cursor) {
             let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
             if let Ok(h) = unsafe { LoadImageW(None, PCWSTR(wide.as_ptr()), IMAGE_CURSOR, size, size, LR_LOADFROMFILE) } {
                 let big = HCURSOR(h.0);
-                let loaded = icon_info(big).map(|(bw, _, _, _)| bw).unwrap_or(size);
-                let got = capture_at(big, 1);
+                let loaded = icon_info(big).map(|(bw, ..)| bw).unwrap_or(size);
+                let got = capture_at(big, 1.0);
                 unsafe {
                     let _ = DestroyCursor(big);
                 }
                 if let Some((img, _)) = got.filter(|(img, _)| seen(img)) {
-                    return Some((img, picture_factor(loaded, w)));
+                    // (what was loaded from the file here says nothing of how the pointer itself is shown)
+                    return Some((CursorImage { fixed, ..img }, picture_factor(loaded, w)));
                 }
             }
         }
-        capture_at(cursor, 4).filter(|(img, _)| seen(img)).map(|(img, k)| (img, k as f32))
+        capture_at(cursor, scale.ceil().max(4.0).min(LARGEST / w.max(h).max(1) as f32)).filter(|(img, _)| seen(img))
     }
 
     /// A pointer's size (its colour bitmap's, or for a black-and-white one half its mask's: the AND and XOR halves stacked) and
-    /// hotspot.
-    fn icon_info(cursor: HCURSOR) -> Option<(i32, i32, i32, i32)> {
+    /// hotspot, and whether Windows shows it at that size everywhere. It does for a pointer a program builds from pixels, as browsers do
+    /// for a page's own pointer. The standard ones and those from a program's resources follow the monitor's scale and the pointer size
+    /// setting (issue 7728). A pointer a program loads from a file does too, but cannot be told from a built one.
+    fn icon_info(cursor: HCURSOR) -> Option<(i32, i32, i32, i32, bool)> {
         unsafe {
-            let mut ii = ICONINFO::default();
-            GetIconInfo(HICON(cursor.0), &mut ii).ok()?;
+            let mut ii = ICONINFOEXW { cbSize: size_of::<ICONINFOEXW>() as u32, ..Default::default() };
+            GetIconInfoExW(HICON(cursor.0), &mut ii).ok().ok()?;
             let size_of_bmp = |b: HBITMAP| {
                 let mut bm = BITMAP::default();
                 (!b.is_invalid() && GetObjectW(HGDIOBJ(b.0), size_of::<BITMAP>() as i32, Some((&mut bm as *mut BITMAP).cast())) != 0).then_some((bm.bmWidth, bm.bmHeight))
@@ -1346,21 +1505,22 @@ mod win {
                 let _ = DeleteObject(HGDIOBJ(ii.hbmMask.0));
             }
             let (w, h) = size?;
-            Some((w, h, ii.xHotspot as i32, ii.yHotspot as i32))
+            // (a standard pointer has no resource any more once the pointer size was changed)
+            let fixed = ii.wResID == 0 && ii.szResName[0] == 0 && standard_name(cursor).is_none();
+            Some((w, h, ii.xHotspot as i32, ii.yHotspot as i32, fixed))
         }
     }
 
-    /// The pointer's picture drawn `k` times its size (fewer if that would pass 256 px, the most Windows draws a pointer at: the
-    /// factor used is given back). Windows draws it from the biggest image the pointer has, so a big one is sharper than a small one
+    /// The pointer's picture drawn `k` times its size (fewer if that would pass `MAX_BOX`, past which nothing is drawn: the factor used
+    /// is given back). Windows draws it from the biggest image the pointer has, so a big one is sharper than a small one
     /// scaled up.
-    fn capture_at(cursor: HCURSOR, k: i32) -> Option<(CursorImage, i32)> {
+    fn capture_at(cursor: HCURSOR, k: f32) -> Option<(CursorImage, f32)> {
         unsafe {
             let icon = HICON(cursor.0);
-            let (w, h, hot_x, hot_y) = icon_info(cursor)?;
-            // (the largest pointer Windows offers is 256 px)
-            let (w, h) = (w.clamp(1, 256), h.clamp(1, 256));
-            let k = k.clamp(1, 256 / w.max(h));
-            let (w, h) = (w * k, h * k);
+            let (w, h, hot_x, hot_y, fixed) = icon_info(cursor)?;
+            let k = k.min(MAX_BOX as f32 / w.max(h).max(1) as f32);
+            let at = |n: i32| (n as f32 * k).round() as i32;
+            let (w, h) = (at(w).max(1), at(h).max(1));
             let mut black = Dib::new(w, h)?;
             let mut white = Dib::new(w, h)?;
             black.pixels().fill(0xFF00_0000);
@@ -1370,7 +1530,7 @@ mod win {
             let _ = GdiFlush();
             let mut px = vec![0u32; (w * h) as usize];
             from_two_backgrounds(black.pixels(), white.pixels(), &mut px);
-            Some((CursorImage { w: w as usize, h: h as usize, hot_x: hot_x * k, hot_y: hot_y * k, px }.cropped(), k))
+            Some((CursorImage { w: w as usize, h: h as usize, hot_x: at(hot_x), hot_y: at(hot_y), full_w: w as f32, fixed, px }.cropped(), k))
         }
     }
 }
@@ -1381,8 +1541,8 @@ mod tests {
 
     #[test]
     fn params_line_round_trips() {
-        let p = Params { opacity: 70, length: 140, min_speed: 40, hide: false, hide_speed: 50, blur: true, shake: true };
-        assert_eq!(p.line(), "opacity=70 length=140 minspeed=40 hide=0 hidespeed=50 blur=1 shake=1");
+        let p = Params { opacity: 70, length: 140, min_speed: 40, hide: false, hide_speed: 50, blur: true, shake: true, shake_size: 80 };
+        assert_eq!(p.line(), "opacity=70 length=140 minspeed=40 hide=0 hidespeed=50 blur=1 shake=1 shakesize=80");
         assert_eq!(Params::parse(&p.line(), Params::default()), p);
     }
 
@@ -1395,11 +1555,13 @@ mod tests {
         // a newer parent's extra word and a broken number leave the rest alone
         assert_eq!(Params::parse("colour=red opacity=abc length=8\r\n", base), Params { length: MIN_LENGTH, ..base });
         assert_eq!(Params::parse("opacity=0", base).opacity, 0);
+        assert_eq!(Params::parse("shakesize=1", base).shake_size, MIN_SHAKE_SIZE);
+        assert_eq!(Params::parse("shakesize=255", base).shake_size, MAX_SHAKE_SIZE);
     }
 
     #[test]
     fn params_pack_round_trips() {
-        let p = Params { opacity: 100, length: 32, min_speed: 200, hide: true, hide_speed: 120, blur: false, shake: true };
+        let p = Params { opacity: 100, length: 32, min_speed: 200, hide: true, hide_speed: 120, blur: false, shake: true, shake_size: 50 };
         assert_eq!(Params::unpack(p.pack()), p);
     }
 
@@ -1524,6 +1686,42 @@ mod tests {
     }
 
     #[test]
+    fn a_fast_circle_is_drawn_round() {
+        // a circle of 200 px, seen every 40 degrees; `frames` frames a report (a screen faster than the mouse sees a place twice)
+        for frames in [1, 3] {
+            let mut t = Trail::default();
+            for i in 0..9 {
+                let turn = (i as f32 * 40.0).to_radians();
+                for _ in 0..frames {
+                    t.step(((turn.cos() * 200.0).round() as i32, (turn.sin() * 200.0).round() as i32), 0.008 / frames as f32, 0.0, 150);
+                }
+            }
+            let mut out = Vec::new();
+            t.copies(0.15, 10.0, 0.5, 0.0, MAX_COPIES, &mut out);
+            // (the first and the last piece have a neighbour on one side only)
+            let inner: Vec<f32> = out.iter().filter(|g| {
+                let turn = g.y.atan2(g.x).to_degrees().rem_euclid(360.0);
+                (41.0..279.0).contains(&turn)
+            }).map(|g| g.x.hypot(g.y)).collect();
+            assert!(inner.len() > 30, "{}", inner.len());
+            // straight pieces cut the circle by up to 12 px
+            assert!(inner.iter().all(|r| (r - 200.0).abs() < 2.5), "{frames}: {inner:?}");
+        }
+    }
+
+    #[test]
+    fn a_straight_uneven_move_stays_on_its_line_and_never_turns_back() {
+        let mut t = Trail::default();
+        for x in [0, 4, 200, 210, 211, 500] {
+            t.step((x, x * 2), 0.008, 0.0, 150);
+        }
+        let mut out = Vec::new();
+        t.copies(0.15, 10.0, 0.5, 0.0, MAX_COPIES, &mut out);
+        assert!(out.iter().all(|g| (g.y - g.x * 2.0).abs() < 0.01), "{out:?}");
+        assert!(out.windows(2).all(|w| w[0].x <= w[1].x + 0.01), "{out:?}");
+    }
+
+    #[test]
     fn strength_is_full_at_the_pointer_and_falls_to_the_tail() {
         assert_eq!(strength_at(0.0), 1.0);
         assert!((strength_at(0.5) - 0.75).abs() < 1e-6);
@@ -1613,23 +1811,37 @@ mod tests {
     }
 
     #[test]
+    fn a_larger_shaken_pointer_grows_to_its_size_and_does_not_vanish_on_the_way_back() {
+        let size = f32::from(MAX_SHAKE_SIZE) / 10.0;
+        let mut g = Grow::default();
+        let peak = (0..80).map(|_| g.step(0.01, true, size)).fold(0.0, f32::max);
+        assert!(peak > size && peak < size * 1.1, "{peak}");
+        assert!((g.step(0.01, true, size) - size).abs() < 0.05);
+        let low = (0..200).map(|_| g.step(0.01, false, size)).fold(f32::MAX, f32::min);
+        assert_eq!(low, Grow::DIP);
+        assert_eq!(g.step(0.01, false, size), 1.0);
+        assert!(!g.active());
+    }
+
+    #[test]
     fn the_pointer_springs_up_holds_and_springs_back() {
+        const SHAKE_SCALE: f32 = SHAKE_SIZE as f32 / 10.0;
         let mut g = Grow::default();
         assert!(!g.active());
         // springs up past the size, then settles on it
-        let peak = (0..50).map(|_| g.step(0.01, true)).fold(0.0, f32::max);
+        let peak = (0..50).map(|_| g.step(0.01, true, SHAKE_SCALE)).fold(0.0, f32::max);
         assert!(peak > SHAKE_SCALE + 0.1 && peak < SHAKE_SCALE + 0.5, "{peak}");
-        assert!((g.step(0.01, true) - SHAKE_SCALE).abs() < 0.02);
+        assert!((g.step(0.01, true, SHAKE_SCALE) - SHAKE_SCALE).abs() < 0.02);
         // held a moment after the shaking
-        assert!((g.step(0.2, false) - SHAKE_SCALE).abs() < 0.02);
+        assert!((g.step(0.2, false, SHAKE_SCALE) - SHAKE_SCALE).abs() < 0.02);
         // springs back, dipping under its size, and comes to rest at it
-        let low = (0..150).map(|_| g.step(0.01, false)).fold(f32::MAX, f32::min);
+        let low = (0..150).map(|_| g.step(0.01, false, SHAKE_SCALE)).fold(f32::MAX, f32::min);
         assert!(low < 0.95 && low > 0.6, "{low}");
-        assert_eq!(g.step(0.01, false), 1.0);
+        assert_eq!(g.step(0.01, false, SHAKE_SCALE), 1.0);
         assert!(!g.active());
         // a slow frame does not throw it off
         let mut g = Grow::default();
-        let v = g.step(0.1, true);
+        let v = g.step(0.1, true, SHAKE_SCALE);
         assert!(v.is_finite() && v > 1.0 && v < SHAKE_SCALE + 1.0, "{v}");
     }
 
@@ -1653,6 +1865,37 @@ mod tests {
         assert_eq!(picture_factor(224, 64), 3.5);
     }
 
+    /// Measured on Windows 11 (26200) with desktop duplication, which gives the real pointer (issue 7728).
+    #[test]
+    fn the_pointer_comes_back_to_the_size_windows_shows() {
+        // (what GetIconInfo gave, Windows' size at the monitor's scale, at the process's, the pointer size setting, the size shown)
+        for (info, monitor, system, base, shown) in [
+            (32, 32, 32, 32, 32),   // 125 %
+            (32, 32, 32, 48, 48),   // 125 %, a larger pointer
+            (48, 48, 48, 48, 72),   // 175 %
+            (64, 64, 64, 96, 192),  // 200 %
+            (48, 32, 48, 32, 32),   // a monitor at 125 % beside a main one at 150 %
+            (48, 32, 48, 96, 96),
+        ] {
+            let got = (info as f32 * shown_width(monitor, base) / system as f32).round() as i32;
+            assert_eq!(got, shown, "{info} px, {monitor}/{system}, pointer size {base}");
+        }
+    }
+
+    #[test]
+    fn a_hidden_pointer_takes_the_size_of_the_monitor_it_goes_to() {
+        let mut s = Shapes::default();
+        s.pick(ARROW, || Some(img(48, 48, 0xFF11_1111)));
+        s.rescale(32.0 / 48.0);
+        s.pick(ARROW, || Some(img(32, 32, 0)));
+        assert_eq!(s.picture().map(|i| (i.w, i.px[0])), Some((32, 0xFF11_1111)), "invisible: the picture it has, at the new size");
+        s.rescale(1.5);
+        assert_eq!(picked(&mut s, ARROW, 0xFF22_2222), 0xFF22_2222, "visible: read again");
+        s.pick(HAND, || Some(CursorImage { fixed: true, ..img(64, 64, 0xFF33_3333) }));
+        s.rescale(1.5);
+        assert_eq!(s.picture().map(|i| i.w), Some(64), "a pointer a program built keeps its size");
+    }
+
     #[test]
     fn the_picture_is_cut_to_its_visible_shape() {
         let mut i = img(32, 32, 0);
@@ -1671,7 +1914,67 @@ mod tests {
     }
 
     fn img(w: usize, h: usize, px: u32) -> CursorImage {
-        CursorImage { w, h, hot_x: 0, hot_y: 0, px: vec![px; w * h] }
+        CursorImage { w, h, full_w: w as f32, px: vec![px; w * h], ..Default::default() }
+    }
+
+    const ARROW: isize = 0x10003;
+    const HAND: isize = 0x1001F;
+
+    /// What `pick` draws for `key` when the pointer reads as `px` (0: the invisible one the hider puts in place).
+    fn picked(s: &mut Shapes, key: isize, px: u32) -> u32 {
+        s.pick(key, || Some(img(2, 2, px)));
+        s.picture().unwrap().px[0]
+    }
+
+    /// Windows keeps a standard pointer's handle when the user picks other pointers and changes the picture under it.
+    #[test]
+    fn new_pointers_under_the_same_handle_are_drawn_from_the_next_run() {
+        let mut s = Shapes::default();
+        assert_eq!(picked(&mut s, ARROW, 0xFFFF_FFFF), 0xFFFF_FFFF);
+        assert_eq!(picked(&mut s, HAND, 0xFFEE_EEEE), 0xFFEE_EEEE);
+        s.new_run();
+        assert_eq!(picked(&mut s, ARROW, 0xFF11_1111), 0xFF11_1111, "a shape seen before");
+        s.new_run();
+        assert_eq!(picked(&mut s, ARROW, 0xFF22_2222), 0xFF22_2222, "the shape being drawn");
+        assert_eq!(picked(&mut s, HAND, 0xFF33_3333), 0xFF33_3333);
+    }
+
+    #[test]
+    fn a_shape_is_read_once_a_run() {
+        let mut s = Shapes::default();
+        let mut reads = 0;
+        for _ in 0..3 {
+            s.new_run();
+            for key in [ARROW, ARROW, HAND, ARROW, HAND] {
+                s.pick(key, || {
+                    reads += 1;
+                    Some(img(2, 2, 0xFF00_0000))
+                });
+            }
+        }
+        assert_eq!(reads, 6);
+    }
+
+    #[test]
+    fn the_invisible_pointer_never_replaces_a_picture() {
+        let mut s = Shapes::default();
+        s.pick(ARROW, || Some(img(2, 2, 0)));
+        assert!(s.picture().is_none(), "nothing to draw yet");
+        picked(&mut s, ARROW, 0xFF11_1111);
+        picked(&mut s, HAND, 0xFF22_2222);
+        s.new_run();
+        assert_eq!(picked(&mut s, ARROW, 0), 0xFF11_1111, "a known shape keeps its last picture");
+        assert_eq!(picked(&mut s, 7, 0), 0xFF11_1111, "an unknown one leaves the last picture drawn");
+        assert!(s.is(ARROW) && !s.is(7));
+    }
+
+    #[test]
+    fn shapes_are_kept_up_to_a_limit() {
+        let mut s = Shapes::default();
+        for key in 0..100 {
+            picked(&mut s, key, 0xFF00_0000);
+        }
+        assert_eq!(s.seen.len(), Shapes::MAX);
     }
 
     #[test]

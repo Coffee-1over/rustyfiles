@@ -13,7 +13,7 @@ use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::dock::status_order::{self, Status};
 
 use crate::settings::{self, Settings};
-use crate::settings_view::{card_body, shell, switch};
+use crate::settings_view::{card_body, note_choices, shell, switch};
 use crate::t;
 use crate::theme::Palette;
 
@@ -67,7 +67,7 @@ impl Render for RowDrag {
 /// A small square button with an arrow; `run` is `None` at the end of the list (drawn faint, nothing to click) and while the Dock is off.
 fn arrow(id: SharedString, p: &Palette, icon: L, tip: &'static str, run: Option<Box<dyn Fn(&mut App)>>) -> AnyElement {
     let pressed = p.pressed;
-    let base = div().id(id).size(px(28.)).flex().items_center().justify_center().rounded(crate::theme::RADIUS_SM).child(Icon::new(icon).size(icon::SM).text_color(p.text));
+    let base = rf_ui::a11y::menu_button(div().id(id), tip, run.is_some()).size(px(28.)).flex().items_center().justify_center().rounded(crate::theme::RADIUS_SM).child(Icon::new(icon).size(icon::SM).text_color(p.text));
     match run {
         Some(run) => base
             .cursor_pointer()
@@ -88,6 +88,7 @@ pub(crate) fn card(p: &Palette, s: &Settings, live: bool) -> Div {
     let last = order.len() - 1;
     // (the battery's row only on a machine that has a battery; the others keep their places in the whole order)
     let battery = rf_win::sysstatus::power::read().present;
+    note_choices(order.iter().filter(|w| **w != Status::Battery || battery).map(|w| name(*w)));
     let rows = order.into_iter().enumerate().filter(move |(_, w)| *w != Status::Battery || battery).map(|(i, which)| {
         let shown = !status_order::is_hidden(&s.dock_status_hidden, which);
         let key = which.key();
@@ -124,7 +125,7 @@ pub(crate) fn card(p: &Palette, s: &Settings, live: bool) -> Div {
                 }
             }))
     });
-    let inner = v_flex().child(card_body(p, L::ArrowUpDown, t!("Durum simgeleri").into(), Some(desc().into()), None)).children(rows);
+    let inner = v_flex().child(card_body(p, L::ArrowUpDown, t!("Ağ, ses, pil ve dil simgeleri").into(), Some(desc().into()), None)).children(rows);
     shell(p).child(if live { inner } else { inner.opacity(0.55) })
 }
 

@@ -185,13 +185,29 @@ struct Read1 {
     head: [u8; 32],
 }
 
-/// Hard links of one file made one entry: the first name met stays, the others become its `links`.
+/// Hard links of one file made one entry: the first name met stays, the others become its `links`. A big group (many files
+/// with the same size and start) looks each id up in a map instead of scanning the entries so far for every file, which is
+/// quadratic in the group; the first name met and the order of the links are the same either way.
 fn merge_links(group: Vec<Read1>) -> Vec<(Read1, Vec<PathBuf>)> {
-    let mut out: Vec<(Read1, Vec<PathBuf>)> = Vec::new();
+    if group.len() <= 32 {
+        let mut out: Vec<(Read1, Vec<PathBuf>)> = Vec::new();
+        for r in group {
+            match out.iter_mut().find(|(o, _)| o.id == r.id) {
+                Some((_, links)) => links.push(r.path),
+                None => out.push((r, Vec::new())),
+            }
+        }
+        return out;
+    }
+    let mut at: HashMap<_, usize> = HashMap::with_capacity(group.len());
+    let mut out: Vec<(Read1, Vec<PathBuf>)> = Vec::with_capacity(group.len());
     for r in group {
-        match out.iter_mut().find(|(o, _)| o.id == r.id) {
-            Some((_, links)) => links.push(r.path),
-            None => out.push((r, Vec::new())),
+        match at.get(&r.id) {
+            Some(&i) => out[i].1.push(r.path),
+            None => {
+                at.insert(r.id, out.len());
+                out.push((r, Vec::new()));
+            }
         }
     }
     out
@@ -236,8 +252,10 @@ pub fn protected_roots() -> Vec<PathBuf> {
         .map(PathBuf::from)
         .collect();
     if let Some(home) = dirs::home_dir() {
-        out.push(home.join(".local/share/flatpak"));
-        out.push(home.join(".local/share/Trash"));
+        // (and what programs keep in the home folder: their settings, profiles, runtimes and games)
+        for d in [".local", ".config", ".var", ".steam", ".wine", ".mozilla", ".thunderbird", ".cargo", ".rustup", ".npm", "snap"] {
+            out.push(home.join(d));
+        }
     }
     out
 }

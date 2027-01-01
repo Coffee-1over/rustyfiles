@@ -235,6 +235,10 @@ fn git_base(root: &Path) -> Command {
         .current_dir(root)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
+        // Keep Git's messages in English (branch counts, checkout conflicts, unmerged branch checks, progress lines) without changing character encoding.
+        .env("LC_MESSAGES", "C")
+        .env_remove("LC_ALL")
+        .env_remove("LANGUAGE")
         // `git config` would list this file instead of the settings the other commands use
         .env_remove("GIT_CONFIG")
         .stdin(Stdio::null())
@@ -435,6 +439,47 @@ pub fn state_for_child(status: &GitStatus, dir: &Path, name: &str) -> Option<Fil
     status.dirs.get(&child).copied()
 }
 
+/// What every child of one listed folder shares, worked out once for the folder instead of
+/// once per row: the folder's repo-relative path, and the untracked / ignored state its
+/// children inherit when the folder is, or lies inside, a collapsed untracked / ignored
+/// folder. A row then costs one join and at most two map lookups (its own entry, then the
+/// folder aggregate), where asking [`state_for_child`] per row also re-derived the relative
+/// path and hashed the child and every ancestor of it again, every frame.
+pub struct ChildStates {
+    rel: Option<PathBuf>,
+    inherited: Option<FileState>,
+}
+
+/// The shared half of [`state_for_child`] for the children of `dir`; pair with
+/// [`state_for_child_in`] for each entry name in it.
+pub fn child_states(status: &GitStatus, dir: &Path) -> ChildStates {
+    let rel = rel_to(&status.root, dir);
+    // Inside a collapsed untracked / ignored folder? The nearest such ancestor of the
+    // folder itself (the folder included) is what every child inherits.
+    let inherited = rel.as_deref().and_then(|rel| {
+        rel.ancestors()
+            .take_while(|a| !a.as_os_str().is_empty())
+            .find_map(|a| match status.files.get(a) {
+                Some(&s @ (FileState::Untracked | FileState::Ignored)) => Some(s),
+                _ => None,
+            })
+    });
+    ChildStates { rel, inherited }
+}
+
+/// [`state_for_child`] for an entry `name` (a single entry name, as listed) in the folder
+/// `children` was made for.
+pub fn state_for_child_in(status: &GitStatus, children: &ChildStates, name: &str) -> Option<FileState> {
+    let child = children.rel.as_deref()?.join(name);
+    if let Some(&s) = status.files.get(&child) {
+        return Some(s);
+    }
+    if let Some(s) = children.inherited {
+        return Some(s);
+    }
+    status.dirs.get(&child).copied()
+}
+
 /// The different states the direct children of `dir` show (what [`state_for_child`] answers for them), found from the status
 /// alone and not child by child: for a list that wants to know what its status column will hold. Empty: every child is clean, or
 /// `dir` is not in the repository.
@@ -464,7 +509,7 @@ pub fn states_in(status: &GitStatus, dir: &Path) -> Vec<FileState> {
 mod states_in_tests {
     use std::path::{Path, PathBuf};
 
-    use super::{FileState, GitStatus, state_for_child, states_in};
+    use super::{FileState, GitStatus, child_states, state_for_child, state_for_child_in, states_in};
 
     fn status() -> GitStatus {
         let mut st = GitStatus { root: PathBuf::from(r"C:\repo"), ..Default::default() };
@@ -495,6 +540,33 @@ mod states_in_tests {
             if let Some(s) = state_for_child(&st, Path::new(r"C:\repo\src"), name) {
                 assert!(src.contains(&s), "{name}: what a row shows is among the states measured");
             }
+        }
+    }
+
+    #[test]
+    fn hoisted_child_states_answer_what_state_for_child_does() {
+        // one of each: clean, modified, a folder by what is under it, untracked and
+        // ignored folders and what is inside them, and a folder outside the repository
+        let mut st = status();
+        st.files.insert(PathBuf::from("target"), FileState::Ignored);
+        st.reindex();
+        let cases: &[(&str, &str, Option<FileState>)] = &[
+            (r"C:\repo", "README.md", None),
+            (r"C:\repo", "top.txt", Some(FileState::Deleted)),
+            (r"C:\repo\src", "a.rs", Some(FileState::Modified)),
+            (r"C:\repo", "src", Some(FileState::Modified)),
+            (r"C:\repo\src", "deep", Some(FileState::Modified)),
+            (r"C:\repo", "notes", Some(FileState::Untracked)),
+            (r"C:\repo\notes", "f.txt", Some(FileState::Untracked)),
+            (r"C:\repo\notes\sub", "f.txt", Some(FileState::Untracked)),
+            (r"C:\repo", "target", Some(FileState::Ignored)),
+            (r"C:\repo\target", "build.bin", Some(FileState::Ignored)),
+            (r"C:\repo\target\debug", "build.bin", Some(FileState::Ignored)),
+            (r"D:\elsewhere", "src", None),
+        ];
+        for (dir, name, want) in cases {
+            assert_eq!(state_for_child(&st, Path::new(dir), name), *want, "{dir} {name}");
+            assert_eq!(state_for_child_in(&st, &child_states(&st, Path::new(dir)), name), *want, "hoisted {dir} {name}");
         }
     }
 
@@ -904,7 +976,9 @@ pub fn push(root: &Path, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
     c.args(["push", "--progress"]);
     if upstream_of(root, &branch).is_none() {
         let remote = remotes.iter().find(|r| *r == "origin").unwrap_or(&remotes[0]);
-        c.args(["-u", remote, &branch]);
+        // (after `--`: both names are the repository's, and one that starts with a dash was read as an option that names a program;
+        // reported privately)
+        c.args(["-u", "--", remote, &branch]);
     }
     run_streaming(c, "git push", on_progress)
 }
@@ -927,7 +1001,7 @@ pub fn remote_url(root: &Path) -> Option<String> {
     let out = if git_program::may_use_shell() {
         run_git(root, &["config", "--get", &format!("remote.{name}.url")])
     } else {
-        run_git(root, &["remote", "get-url", name])
+        run_git(root, &["remote", "get-url", "--", name])
     };
     let out = out.ok()?;
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -995,7 +1069,7 @@ pub fn clone(url: &str, dest_parent: &Path, on_progress: &mut dyn FnMut(&str)) -
     }
     let last = url.trim_end_matches(['/', '\\']).rsplit(['/', '\\', ':']).next().unwrap_or("");
     let name = last.strip_suffix(".git").unwrap_or(last);
-    let name = if name.is_empty() { "repo" } else { name };
+    let name = if matches!(name, "" | "." | "..") { "repo" } else { name };
     std::fs::create_dir_all(dest_parent).map_err(|e| anyhow::Error::new(e).context(crate::tr::tr("Hedef klasör oluşturulamadı")))?;
     let mut c = git_cmd(dest_parent)?;
     // (a repository named "remote" is one wslgit would take for a command, see `git_program`; "./remote" is not)
@@ -1020,7 +1094,8 @@ pub struct Commit {
 /// `git log -1` for `path` (or HEAD when `None`). `None` when there is no such commit.
 pub fn last_commit(root: &Path, path: Option<&Path>) -> Option<Commit> {
     let mut c = git_read(root);
-    c.args(["log", "-1", "--format=%h%x00%s%x00%an%x00%ct"]);
+    // (a name is no pattern: git took "a[1].txt" for "a1.txt" too, and gave whichever was changed last)
+    c.args(["--literal-pathspecs", "log", "-1", "--format=%h%x00%s%x00%an%x00%ct"]);
     if let Some(p) = path {
         c.arg("--").arg(p);
     }
@@ -2063,5 +2138,23 @@ u UU N... 100644 100644 100644 100644 a b c conflict.txt\0\
         assert_eq!(got.len(), 2);
         assert_eq!(rel_inside(Path::new(r"C:\r"), Path::new(r"c:\R\a\b")).as_deref(), Some("a/b"));
         assert_eq!(rel_inside(Path::new(r"C:\r"), Path::new(r"C:\rx")), None);
+    }
+
+    #[test]
+    fn git_commands_ask_git_for_english_messages() {
+        let cmd = git_base(Path::new("."));
+        let envs: Vec<(&std::ffi::OsStr, Option<&std::ffi::OsStr>)> = cmd.get_envs().collect();
+        assert!(
+            envs.contains(&(std::ffi::OsStr::new("LC_MESSAGES"), Some(std::ffi::OsStr::new("C")))),
+            "LC_MESSAGES is C so git prints English",
+        );
+        assert!(
+            envs.contains(&(std::ffi::OsStr::new("LC_ALL"), None)),
+            "LC_ALL is removed so it cannot override LC_MESSAGES",
+        );
+        assert!(
+            envs.contains(&(std::ffi::OsStr::new("LANGUAGE"), None)),
+            "LANGUAGE is removed so GNU gettext cannot override LC_MESSAGES",
+        );
     }
 }

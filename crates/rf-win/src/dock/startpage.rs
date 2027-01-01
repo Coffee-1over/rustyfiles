@@ -29,8 +29,6 @@ pub const SIDE_PAD: f32 = 28.0;
 pub const TOP_PAD: f32 = 24.0;
 /// The search field.
 pub const SEARCH_H: f32 = 36.0;
-/// Its corner radius (a pill).
-pub const SEARCH_RADIUS: f32 = 18.0;
 /// Between the search field and the first heading, and between two sections.
 pub const SECTION_GAP: f32 = 24.0;
 /// A section's heading row ("Sabitlenenler" and its "Tümü" button; "Önerilenler").
@@ -189,6 +187,12 @@ pub fn next_tab_stop(at: TabStop, back: bool, page_button_shown: bool) -> TabSto
 /// Whether the page button is drawn: not over a result list, and not before the apps list has come.
 pub fn page_button_shown(searching: bool, apps_ready: bool) -> bool {
     !searching && apps_ready
+}
+
+/// Whether the page has the list of all apps, so that a click on one of its letters (or F4) opens the letters to jump to: the
+/// all-apps page always (issue 5070: its letters did nothing), the home page when it shows all apps under the pinned ones (`overview`).
+pub fn letters_offered(page: Page, overview: bool) -> bool {
+    page == Page::All || overview
 }
 
 // ---------------------------------------------------------------- the home page's rows
@@ -455,6 +459,15 @@ mod tests {
         assert!(!backspace_goes_back(Page::All, false), "with text typed it deletes");
         assert!(!backspace_goes_back(Page::Home, true), "the home page has no page behind it");
         assert_eq!(Page::default(), Page::Home, "the panel opens on the home page");
+    }
+
+    /// Issue 5070: the letters of the all-apps page did nothing unless the home page showed all apps too.
+    #[test]
+    fn the_letters_to_jump_to_are_offered_wherever_all_apps_are_listed() {
+        assert!(letters_offered(Page::All, false));
+        assert!(letters_offered(Page::All, true));
+        assert!(letters_offered(Page::Home, true), "the home page lists all apps");
+        assert!(!letters_offered(Page::Home, false), "only the pinned and the recommended ones are there");
     }
 
     #[test]

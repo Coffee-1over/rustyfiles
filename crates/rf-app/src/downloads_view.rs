@@ -180,12 +180,17 @@ fn fetch(rpc: &Option<Rpc>) -> (Option<Rpc>, Option<Vec<Live>>) {
     (Some(r), Some(list))
 }
 
+/// What to ask about the disk `folder` is on: its drive (`C:\`), and where there are no drive letters the folder itself, since
+/// another disk can be mounted anywhere above it.
+fn volume_root(folder: &std::path::Path) -> PathBuf {
+    if cfg!(windows) { folder.components().take(1).collect::<PathBuf>().join("\\") } else { folder.to_path_buf() }
+}
+
 /// What the finished list needs from the disk: whether each file is still there, and the Downloads folder's free space.
 fn look_at_disk(list: &[Entry]) -> (Vec<bool>, Option<u64>) {
     let there = list.iter().map(|e| e.path.exists()).collect();
     let free = dirs::download_dir().and_then(|d| {
-        let root: PathBuf = d.components().take(1).collect::<PathBuf>().join("\\");
-        rf_win::volume::volume_info(&root).ok().map(|v| v.free)
+        rf_win::volume::volume_info(&volume_root(&d)).ok().map(|v| v.free)
     });
     (there, free)
 }
@@ -425,8 +430,7 @@ impl DownloadsView {
 /// A small square button with an icon and a tooltip.
 fn icon_button(id: impl Into<ElementId>, icon: L, tip: &'static str, p: &Palette) -> Stateful<Div> {
     let hover = p.hover;
-    div()
-        .id(id.into())
+    rf_ui::a11y::button(div().id(id.into()), tip)
         .size(px(28.))
         .flex()
         .items_center()
@@ -552,8 +556,7 @@ impl Render for DownloadsView {
         let nothing_finished = self.history.is_empty() && seeding.is_empty();
         let free = self.free.map(|f| format!("{} {}", format::size(f), t!("boş (İndirilenler)")));
         let clear = (!self.history.is_empty()).then(|| {
-            div()
-                .id("dl-clear")
+            rf_ui::a11y::button(div().id("dl-clear"), t!("Listeyi temizle"))
                 .px_2()
                 .py_1()
                 .rounded(theme::RADIUS_SM)
@@ -831,8 +834,7 @@ fn done_row(i: usize, e: &Entry, there: bool, selected: bool, p: &Palette, me: W
     let (select, open, show, forget, menu_path) = (e.path.clone(), e.path.clone(), e.path.clone(), e.path.clone(), e.path.clone());
     let (me_click, me_menu, me_forget) = (me.clone(), me.clone(), me);
     let when = format::datetime(e.finished_ms);
-    h_flex()
-        .id(("dl-done", i))
+    rf_ui::a11y::list_item(h_flex().id(("dl-done", i)), e.name.clone(), selected)
         .relative()
         .px_2()
         .py_1p5()
@@ -910,12 +912,13 @@ struct DownloadsWindow {
 
 impl Render for DownloadsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = Palette::for_window(window);
+        let material = crate::theme::cleartype_material(WindowBackgroundAppearance::MicaBackdrop);
+        let p = Palette::for_window(window).on_material(material, window);
         // (follows the setting both ways: glass when it is Glass, its Mica back when it is not or the engine gives up)
         self.glass.sync(
             crate::theme::window_glass(),
             p.dark,
-            crate::theme::cleartype_material(WindowBackgroundAppearance::MicaBackdrop),
+            material,
             window,
             cx,
             |w: &mut DownloadsWindow| &mut w.glass,
@@ -923,7 +926,9 @@ impl Render for DownloadsWindow {
         v_flex()
             .relative()
             .size_full()
-            .bg(p.content_bg)
+            .children(rf_ui::wheel_pan::in_window(window, cx))
+            // (without a material behind it the content's thin wash lies on the window's own ground, issue 6397)
+            .bg(if p.window_bg.a >= 1.0 { p.window_bg.blend(p.content_bg) } else { p.content_bg })
             .child(
                 p.title_bar(theme::TITLEBAR_H, rf_ui::tokens::typography::CAPTION.apply(
                     div().text_color(p.text_secondary).child("hyperdownload"),
@@ -962,6 +967,7 @@ pub fn open_window(cx: &mut App) {
         window.set_window_title("hyperdownload");
         // it often lies over a main window: with glass behind it, the glass must not bend its picture
         crate::glass::keep_out_of_capture(crate::look::window::hwnd_of(window));
+        rf_win::menu_theme::follow(crate::look::window::hwnd_of(window));
         let view = cx.new(|cx| DownloadsView::new(true, cx));
         cx.new(|_| DownloadsWindow { view, glass: Default::default() })
     });
@@ -986,6 +992,13 @@ mod tests {
     // (not `super::*`: the toolkit's glob import brings a `test` attribute of its own)
     use super::live_of;
     use serde_json::json;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_free_space_is_that_of_the_folders_disk() {
+        let root = super::volume_root(&std::env::temp_dir());
+        assert!(rf_win::volume::volume_info(&root).unwrap().free > 0);
+    }
 
     /// A torrent from a browser's magnet gets Watch too when its main file is a video; a document, a seeding torrent or an HTTP
     /// download does not.

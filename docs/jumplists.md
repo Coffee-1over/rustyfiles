@@ -1,12 +1,20 @@
 # Jump lists (`rf_win::jumplists`, `jumplist_probe`)
 
 What Windows' taskbar shows when you right-click an app's button: the app's Tasks ("New window"), the categories it wrote itself,
-the items pinned to it, and its Recent or Frequent documents. The dock and the Start panel will show the same, so the shell has to
-read them without Explorer's help. This is the data side only: **no interface, no removing of an item, no clearing, no pinning**.
+the items pinned to it, and its Recent or Frequent documents. The [Dock](../crates/rf-app/src/dock/jump_source.rs) builds menu sections from these items.
+Read on a worker. Keep the list for the user's choice. A read can return an empty list and a task can be a separator.
+An entry is pinned or unpinned with `jumplists::pin` (below).
 
 ```rust
-let list = rf_win::jumplists::read(&AppKey::from_pin(&pin), 10);   // a worker thread; empty on any failure
-rf_win::jumplists::open(&list.tasks[0])?;                          // starts the item through rf_win::dock::launch
+use rf_win::jumplists::{AppKey, JumpTarget};
+
+let list = rf_win::jumplists::read(&AppKey::from_pin(&pin), 10);
+// After the user chooses a task, use its index in this list.
+if let Some(item) = list.tasks.get(chosen_index) {
+    if !matches!(&item.target, JumpTarget::Separator) {
+        rf_win::jumplists::open(item)?;
+    }
+}
 ```
 
 `JumpList { tasks, custom: Vec<JumpCategory>, pinned, recent, frequent, which }`. A `JumpItem` is a title, an `Option<IconSource>` (the
@@ -22,8 +30,6 @@ shows no automatic items for it, which is the documented rule for an app that wr
 `AppendKnownCategory`; not checked against the taskbar's picture on this machine), or `Unknown` (no custom list at all, or an
 empty one: Windows' default, Recent). `JumpList::automatic()` is what the taskbar would show in that category: Frequent for
 `Frequent`, nothing for `Neither`, else Recent. `recent` and `frequent` still hold what the shell listed, whatever `which` is.
-
-Off by default in the sense that nothing calls it yet: no setting, no switch, no window, no thread of its own.
 
 ## Where each part comes from
 
@@ -132,8 +138,11 @@ separator flag (`System.AppUserModel.IsDestListSeparator`) come from the link's 
 
 ## What is never written
 
-Windows' stores are never written: no pin, no unpin, no removal of an item, no `RemoveAllDestinations`, no `ICustomDestinationList`
-for another app. The reader opens files for reading only, asks the shell only to list (and only for apps that already have an
+Reading writes nothing, and there is no removal of an item, no `RemoveAllDestinations` and no `ICustomDestinationList` for another
+app. The one change made on request is a pin (`jumplists::pin::set_pinned`). It is made by the shell's own automatic-destinations
+object, the one the taskbar's list uses, so both show the same pins; the file is never written by hand. The object is not
+documented. It is asked for by exact interface id, and `pin::available` says no where Windows does not know the id. Each call has
+`BUDGET` as its time limit, and a change that finds the file busy is tried twice more. The reader opens files for reading only, asks the shell only to list (and only for apps that already have an
 automatic file, so that nothing is created for an app that has none), and creates no file. The probe notes the size and
 last-write time of every file in both folders before the reader part and after it, and prints how many differ (changed, added,
 removed), split into the files of the apps it asked about and all the others: a reader that wrote would show in the first number
@@ -145,9 +154,11 @@ writes a list for the test binary's identity, as it always did.
 
 ## Trying it
 
-```
-cargo run -p rf-win --example jumplist_probe              parts 1 to 3
-cargo run -p rf-win --example jumplist_probe -- --no-reader   the file names and the parsers only
+The second command limits the probe to file names and parsers.
+
+```powershell
+.\scripts\cargo-guard.cmd run -p rf-win --example jumplist_probe
+.\scripts\cargo-guard.cmd run -p rf-win --example jumplist_probe -- --no-reader
 ```
 
 Windowless and read-only. It prints counts and timings (never an app's name, a title or a path): the sweep of the AppID hash, how

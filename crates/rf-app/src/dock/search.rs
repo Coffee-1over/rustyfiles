@@ -5,7 +5,7 @@
 //! rustyfiles over a pipe (`search_pipe`) and arrive after the rest. This module is the pure part: the rows for a state of the
 //! answers, which row is selected when the rows change under it, and whether Enter has to wait.
 
-use crate::quick_search::{Item, Section, Target, merge};
+use crate::quick_search::{Item, Ranking, Section, Target, merge_with};
 use crate::search_pipe::Index;
 
 /// What is known about the files for the current query.
@@ -45,14 +45,23 @@ impl Entry {
     pub fn is_app(&self) -> bool {
         matches!(self, Entry::Item(Item { target: Target::App { .. }, .. }))
     }
+
+    fn is_answer(&self) -> bool {
+        matches!(self, Entry::Item(Item { target: Target::Calc { .. }, .. }))
+    }
 }
 
 /// The rows for the answers so far to the typed `query`: the best match if the user's earlier choices know one, then the quick
 /// search's sections in its order (apps, settings, files, bookmarks, web); where there is no main app a row that offers to start it
-/// stands where the files would be.
-pub fn entries(query: &str, local: &[Item], files: &[Item], state: Files) -> Vec<Entry> {
-    let merged = merge(query, local.to_vec(), files.to_vec());
-    let mut out: Vec<Entry> = merged.into_iter().map(Entry::Item).collect();
+/// stands where the files would be. The answer to a typed calculation is above them all, as in the quick search.
+pub fn entries(query: &str, ranking: &Ranking, local: &[Item], files: &[Item], state: Files) -> Vec<Entry> {
+    let answer = crate::calc::answer(query);
+    // (the "*" of a multiplication is not a wildcard: what the index matched with it is noise)
+    let files = if answer.is_some() && query.contains('*') { &[] } else { files };
+    // (a typed path is among the local rows, and the index may know the same place)
+    let files = files.iter().filter(|f| !local.iter().any(|l| l.target.key() == f.target.key())).cloned().collect();
+    let merged = merge_with(ranking.weights(), local.to_vec(), files);
+    let mut out: Vec<Entry> = answer.map(crate::quick_search::calc_item).into_iter().chain(merged).map(Entry::Item).collect();
     if state == Files::NoMain {
         let at = out.iter().position(|e| matches!(e, Entry::Item(i) if i.section > Section::Files)).unwrap_or(out.len());
         out.insert(at, Entry::StartMain);
@@ -88,12 +97,13 @@ impl Selection {
 }
 
 /// Whether Enter has to wait for the files before it opens anything: the user has not moved the selection, files are still on their
-/// way, and the first row is not an app (an app is a sure thing that does not need the files to be known) OR the best match for
+/// way, and the first row is not an app or a sum's answer (a sure thing that does not need the files to be known) OR the best match for
 /// this query is a file (`best_is_file`: what the user opened for these letters before is about to become the first row). Without
 /// this, Enter in the few milliseconds before the file answer arrives would open the web search for "rapor.docx", or the app that
 /// stands first until the file the user always opens arrives.
 pub fn enter_must_wait(sel: &Selection, rows: &[Entry], files: Files, best_is_file: bool) -> bool {
-    *sel == Selection::First && files == Files::Pending && (best_is_file || !rows.get(sel.index(rows)).is_some_and(Entry::is_app))
+    let first = rows.get(sel.index(rows));
+    *sel == Selection::First && files == Files::Pending && !first.is_some_and(Entry::is_answer) && (best_is_file || !first.is_some_and(Entry::is_app))
 }
 
 /// A file the main app found, as a row: the name, and the folder it is in under it.
@@ -153,6 +163,11 @@ mod tests {
         item(Section::Bookmarks, Target::Url { url: url.into() }, url)
     }
 
+    /// The rows with nothing lifted: no use counts and no picks, as a fresh store would rank them.
+    fn entries(query: &str, local: &[Item], files: &[Item], state: Files) -> Vec<Entry> {
+        super::entries(query, &Ranking::default(), local, files, state)
+    }
+
     fn titles(rows: &[Entry]) -> Vec<String> {
         rows.iter().map(|e| match e {
             Entry::Item(i) => i.title.clone(),
@@ -168,6 +183,15 @@ mod tests {
         // the files arrive: after the apps, before the bookmarks and the web
         let got = entries("", &local, &[file("C:\\notes.txt"), file("C:\\notebook.md")], Files::Done(Index::Ready));
         assert_eq!(titles(&got), ["Notepad", "C:\\notes.txt", "C:\\notebook.md", "https://a.example/", "not"]);
+    }
+
+    #[test]
+    fn a_typed_sum_is_answered_above_everything_and_enter_does_not_wait() {
+        let rows = entries("12*8", &[app("Notepad"), web("12*8")], &[file("C:\\12x8.txt")], Files::Pending);
+        assert_eq!(titles(&rows), ["96", "Notepad", "12*8"], "the files a \"*\" matched are noise");
+        assert_eq!(Selection::First.index(&rows), 0);
+        assert!(!enter_must_wait(&Selection::First, &rows, Files::Pending, true));
+        assert_eq!(titles(&entries("2026", &[web("2026")], &[], Files::NoMain)), ["<start main>", "2026"], "a number is not a sum");
     }
 
     #[test]
@@ -205,6 +229,13 @@ mod tests {
         // files arrive: the first row is still the first row
         let b = entries("", &[app("A"), web("q")], &[file("C:\\q.txt")], Files::Done(Index::Ready));
         assert_eq!(sel.index(&b), 0);
+    }
+
+    #[test]
+    fn a_typed_path_stands_once_when_the_index_knows_it_too() {
+        let rows = entries(r"C:\a\x.txt", &[file(r"C:\a\x.txt"), web("q")], &[file(r"C:\a\x.txt"), file(r"C:\b\x.txt")], Files::Done(Index::Ready));
+        assert_eq!(rows.iter().filter(|e| e.key() == Entry::Item(file(r"C:\a\x.txt")).key()).count(), 1);
+        assert_eq!(rows.len(), 3);
     }
 
     #[test]

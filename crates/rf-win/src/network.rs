@@ -23,6 +23,17 @@ pub fn server_root(path: &Path) -> Option<String> {
     (!rest.is_empty() && !rest.contains('\\')).then(|| rest.to_string())
 }
 
+/// `\\server\share` or `\\server\share\` (nothing under the share) → `Some("\\server\share")`.
+pub fn share_root(path: &Path) -> Option<String> {
+    let s = path.to_str()?;
+    let rest = s.strip_prefix(r"\\")?.trim_end_matches('\\');
+    if rest.starts_with('?') || rest.starts_with('.') {
+        return None;
+    }
+    let (server, share) = rest.split_once('\\')?;
+    (!server.is_empty() && !share.is_empty() && !share.contains('\\')).then(|| format!(r"\\{rest}"))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Share {
     pub name: String,
@@ -110,15 +121,55 @@ pub fn network_shortcuts() -> Vec<(String, PathBuf)> {
     let Some(dir) = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(r"Microsoft\Windows\Network Shortcuts")) else {
         return Vec::new();
     };
+    shortcuts_in(&dir)
+}
+
+/// Takes one of [`network_shortcuts`] away by its name. Only the shortcut: nothing on the server is touched, or even asked for, so it
+/// works with the server switched off (issue 8853).
+pub fn remove_network_shortcut(name: &str) -> std::io::Result<()> {
+    let dir = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(r"Microsoft\Windows\Network Shortcuts")).ok_or(std::io::ErrorKind::NotFound)?;
+    remove_shortcut_in(&dir, name)
+}
+
+/// The two files Windows makes for a location and then the folder, by name and never recursively: a folder holding anything else stays.
+fn remove_shortcut_in(dir: &std::path::Path, name: &str) -> std::io::Result<()> {
+    let place = dir.join(name);
+    if place.parent() != Some(dir) || !place.join("target.lnk").is_file() {
+        return Err(std::io::ErrorKind::NotFound.into());
+    }
+    // (Windows marks the folder read-only, so that it reads desktop.ini; such a folder cannot be removed)
+    let writable = |p: &std::path::Path| {
+        if let Ok(m) = std::fs::metadata(p)
+            && m.permissions().readonly()
+        {
+            let mut perm = m.permissions();
+            perm.set_readonly(false);
+            let _ = std::fs::set_permissions(p, perm);
+        }
+    };
+    for file in ["target.lnk", "desktop.ini"] {
+        let p = place.join(file);
+        writable(&p);
+        match std::fs::remove_file(&p) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    writable(&place);
+    std::fs::remove_dir(&place)
+}
+
+fn shortcuts_in(dir: &std::path::Path) -> Vec<(String, PathBuf)> {
     let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut out: Vec<(String, PathBuf)> = rd
         .filter_map(|e| e.ok())
         .filter_map(|e| {
             let p = e.path();
             let lnk = p.join("target.lnk");
-            let target = crate::shortcut::resolve(&lnk).ok()?.target;
+            let mut target = crate::shortcut::resolve(&lnk).ok()?.target;
             if target.as_os_str().is_empty() {
-                return None;
+                // an FTP site has no path, only an address: without this it was missing from the network locations
+                target = crate::shortcut::ftp_address(&lnk)?;
             }
             Some((e.file_name().to_string_lossy().into_owned(), target))
         })
@@ -138,7 +189,7 @@ pub fn restore_remembered_drives() -> Vec<(char, u32)> {
     // (in mpr.dll but not in the SDK's import library: looked up at run time)
     type Restore = unsafe extern "system" fn(*mut std::ffi::c_void, *const u16, i32) -> u32;
     let restore: Option<Restore> = unsafe {
-        windows::Win32::System::LibraryLoader::LoadLibraryW(windows::core::w!("mpr.dll"))
+        crate::load_system_dll(windows::core::w!("mpr.dll"))
             .ok()
             .and_then(|m| windows::Win32::System::LibraryLoader::GetProcAddress(m, windows::core::s!("WNetRestoreSingleConnectionW")))
             .map(|f| std::mem::transmute::<unsafe extern "system" fn() -> isize, Restore>(f))
@@ -192,9 +243,11 @@ pub fn sign_in_place(path: &Path) -> Option<SignInPlace> {
 }
 
 /// Whether a listing failed because the network wants a (another) sign-in: the logon failed (1326), the password is wrong (86) or
-/// the connection has no credentials (1244). `text` is the listing's error as shown ([`crate::listing::ListError`]).
+/// the connection has no credentials (1244). A drive of a domain whose remembered sign-in is not taken any more answers 1265 ("cannot
+/// contact a domain controller"), and Explorer asks there too (issue 7713). `text` is the listing's error as shown
+/// ([`crate::listing::ListError`]).
 pub fn sign_in_error(text: &str) -> bool {
-    [1326u32, 86, 1244].iter().any(|c| text == crate::listing::ListError::Os(*c).to_string())
+    [1326u32, 86, 1244, 1265].iter().any(|c| text == crate::listing::ListError::Os(*c).to_string())
 }
 
 /// Whether the folder at `path` should ask for a sign in after the listing error `text`.
@@ -234,7 +287,7 @@ pub fn sign_in(place: &SignInPlace) -> bool {
             // (in mpr.dll but not in the SDK's import library: looked up at run time, as in `restore_remembered_drives`)
             type Restore = unsafe extern "system" fn(*mut std::ffi::c_void, *const u16, i32) -> u32;
             let restore: Option<Restore> = unsafe {
-                windows::Win32::System::LibraryLoader::LoadLibraryW(windows::core::w!("mpr.dll"))
+                crate::load_system_dll(windows::core::w!("mpr.dll"))
                     .ok()
                     .and_then(|m| windows::Win32::System::LibraryLoader::GetProcAddress(m, windows::core::s!("WNetRestoreSingleConnectionW")))
                     .map(|f| std::mem::transmute::<unsafe extern "system" fn() -> isize, Restore>(f))
@@ -275,6 +328,7 @@ mod tests {
         assert!(sign_in_error(&ListError::Os(1326).to_string()));
         assert!(sign_in_error(&ListError::Os(86).to_string()));
         assert!(sign_in_error(&ListError::Os(1244).to_string()));
+        assert!(sign_in_error(&ListError::Os(1265).to_string())); // issue 7713
         assert!(!sign_in_error(&ListError::Os(87).to_string()));
         assert!(!sign_in_error(&ListError::AccessDenied.to_string()));
         assert!(!sign_in_error(&ListError::NetworkPath.to_string()));
@@ -301,6 +355,68 @@ mod tests {
     }
 
     #[test]
+    fn a_share_is_told_from_its_server_and_from_a_folder_in_it() {
+        assert_eq!(share_root(Path::new(r"\\nas\media")).as_deref(), Some(r"\\nas\media"));
+        assert_eq!(share_root(Path::new(r"\\192.0.2.7\my files\")).as_deref(), Some(r"\\192.0.2.7\my files"));
+        for other in [r"\\nas", r"\\nas\", r"\\nas\media\films", r"\\?\C:\x", r"\\.\pipe\x", r"C:\", r"C:\x"] {
+            assert_eq!(share_root(Path::new(other)), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn an_ftp_site_added_in_windows_is_listed() {
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
+        use windows::Win32::UI::Shell::{ILFree, IShellLinkW, SHParseDisplayName, ShellLink};
+        use windows::core::{Interface, PCWSTR, w};
+        crate::shell::ensure_com();
+        let dir = std::env::temp_dir().join(format!("rf-netloc-{}", std::process::id()));
+        let place = dir.join("Phone");
+        std::fs::create_dir_all(&place).unwrap();
+        unsafe {
+            let mut pidl = std::ptr::null_mut();
+            SHParseDisplayName(w!("ftp://192.0.2.1/"), None, &mut pidl, 0, None).unwrap();
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+            link.SetIDList(pidl).unwrap();
+            ILFree(Some(pidl));
+            let to = crate::wide::wide(place.join("target.lnk"));
+            link.cast::<IPersistFile>().unwrap().Save(PCWSTR(to.as_ptr()), true).unwrap();
+        }
+        let plain = crate::shortcut::resolve(&place.join("target.lnk")).unwrap().target;
+        let got = shortcuts_in(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!("GetPath gave {plain:?}, listed {got:?}");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, "Phone");
+        assert!(got[0].1.to_string_lossy().trim_end_matches('/').eq_ignore_ascii_case("ftp://192.0.2.1"), "{got:?}");
+    }
+
+    /// Issue 8853: the location goes with the two files Windows made for it, and nothing beside or under it is taken along.
+    #[test]
+    fn removing_a_network_location_takes_only_its_shortcut() {
+        let dir = std::env::temp_dir().join(format!("rf-netloc-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for place in ["Phone", "Kept", "Full"] {
+            std::fs::create_dir_all(dir.join(place)).unwrap();
+            std::fs::write(dir.join(place).join("target.lnk"), "x").unwrap();
+            std::fs::write(dir.join(place).join("desktop.ini"), "x").unwrap();
+        }
+        std::fs::write(dir.join("Full").join("mine.txt"), "x").unwrap();
+        let mut read_only = std::fs::metadata(dir.join("Phone")).unwrap().permissions();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(dir.join("Phone"), read_only).unwrap();
+        remove_shortcut_in(&dir, "Phone").unwrap();
+        assert!(!dir.join("Phone").exists());
+        assert!(dir.join("Kept").join("target.lnk").is_file());
+        assert!(remove_shortcut_in(&dir, "Full").is_err());
+        assert!(dir.join("Full").join("mine.txt").is_file());
+        for not_one in ["", "..", "Gone", r"Kept\..\Kept"] {
+            assert!(remove_shortcut_in(&dir, not_one).is_err(), "{not_one}");
+        }
+        assert!(dir.join("Kept").join("target.lnk").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn local_shares() {
         // localhost always answers (may legitimately be empty without user shares)
         let r = shares("localhost");
@@ -318,6 +434,26 @@ pub fn map_drive_dialog(owner: isize) {
     // SAFETY: plain Win32 dialog call on a valid (or null) owner window
     unsafe {
         let _ = WNetConnectionDialog(HWND(owner as *mut _), RESOURCETYPE_DISK.0);
+    }
+}
+
+/// The same dialog with `share` (`\\server\share`) already in its folder box: only the drive letter is left to choose (issue 1666,
+/// where the address of a NAS had to be typed again for every drive).
+pub fn map_share_dialog(owner: isize, share: &str) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::NetworkManagement::WNet::{CONNECTDLGSTRUCTW, NETRESOURCEW, RESOURCETYPE_DISK, WNetConnectionDialog1W};
+    use windows::core::PWSTR;
+    let mut remote = wide(share);
+    let mut resource = NETRESOURCEW { dwType: RESOURCETYPE_DISK, lpRemoteName: PWSTR(remote.as_mut_ptr()), ..Default::default() };
+    let mut dialog = CONNECTDLGSTRUCTW {
+        cbStructure: size_of::<CONNECTDLGSTRUCTW>() as u32,
+        hwndOwner: HWND(owner as *mut _),
+        lpConnRes: &mut resource,
+        ..Default::default()
+    };
+    // SAFETY: the structures and the name they point to outlive the call, which returns when the dialog closes
+    unsafe {
+        let _ = WNetConnectionDialog1W(&mut dialog);
     }
 }
 
@@ -425,7 +561,10 @@ pub fn net_command_line(c: NetCmd) -> (&'static str, &'static [&'static str]) {
 /// Starts `c` and returns at once: the program runs on its own, a thread only waits for it to end (so it is not left a zombie).
 pub fn run_net_command(c: NetCmd) {
     let (program, args) = net_command_line(c);
-    std::thread::spawn(move || match std::process::Command::new(program).args(args).spawn() {
+    // (by its full path: by the name alone a program of that name beside ours would be started. Explorer is not in System32)
+    let system = crate::dock::taskmgr::system_dir();
+    let path = if program == "explorer.exe" { system.parent().unwrap_or(&system).join(program) } else { system.join(program) };
+    std::thread::spawn(move || match std::process::Command::new(path).args(args).spawn() {
         Ok(mut child) => {
             let _ = child.wait();
         }

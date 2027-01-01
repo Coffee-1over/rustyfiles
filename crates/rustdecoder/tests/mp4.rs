@@ -1,5 +1,7 @@
 //! The MP4 reader against ffprobe's view of the same files (tests/data, made with ffmpeg).
 
+mod common;
+
 use std::fs::File;
 use std::path::Path;
 
@@ -66,6 +68,22 @@ fn h264_with_b_frames_and_aac() {
     assert!((m.duration_secs() - 1.0).abs() < 0.05);
 }
 
+/// Dolby Vision video is HEVC under a name of its own.
+#[test]
+fn hevc_named_as_dolby_vision() {
+    let plain = open("hevc10_rot.mov");
+    let mut bytes = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/hevc10_rot.mov")).unwrap();
+    let at = bytes.windows(4).position(|w| w == b"hvc1").unwrap();
+    for name in [b"dvh1", b"dvhe"] {
+        bytes[at..at + 4].copy_from_slice(name);
+        let m = rustdecoder::mp4::read(&mut std::io::Cursor::new(&bytes)).unwrap();
+        let v = m.video().unwrap();
+        assert_eq!(&v.fourcc, name);
+        assert!(matches!(&v.codec, Codec::Hevc { config } if config[0] == 1));
+        assert_eq!(v.samples.len(), plain.video().unwrap().samples.len());
+    }
+}
+
 #[test]
 fn hevc_10_bit_rotated_mov() {
     let m = open("hevc10_rot.mov");
@@ -96,6 +114,105 @@ fn samples_read_back() {
     // length-prefixed NAL units: the first length fits in the sample
     let n = u32::from_be_bytes(buf[..4].try_into().unwrap()) as usize;
     assert!(n + 4 <= buf.len());
+}
+
+/// MP4 calls MP2 and MP3 sound the same: the frames tell them apart.
+#[test]
+fn mp2_and_mp3_sound_are_told_apart() {
+    if !common::have_ffmpeg() {
+        eprintln!("skipped: ffmpeg not found");
+        return;
+    }
+    for (name, codec, fourcc) in [("s_mp2.mp4", "mp2", b"mp2 "), ("s_mp3.mp4", "libmp3lame", b"mp4a")] {
+        let clip = common::temp_dir().join(name);
+        let made = std::process::Command::new("ffmpeg").args(["-y", "-v", "error", "-f", "lavfi", "-i", "sine=f=440:r=48000:d=1", "-c:a", codec, "-b:a", "128k"]).arg(&clip).status().unwrap();
+        assert!(made.success(), "{name}");
+        let m = mp4::read(&mut File::open(&clip).unwrap()).unwrap();
+        let a = m.tracks.iter().find(|t| t.kind == Kind::Audio).unwrap();
+        assert_eq!((&a.fourcc, a.codec == Codec::Mp3), (fourcc, codec != "mp2"), "{name}");
+        assert!(!a.samples.is_empty(), "{name}");
+    }
+}
+
+/// An MP4 says 16 bits for uncompressed sound of any size; the real size is in its `pcmC` box.
+#[test]
+fn uncompressed_mp4_sound_of_any_size_plays_as_in_ffmpeg() {
+    if !common::have_ffmpeg() {
+        eprintln!("skipped: ffmpeg not found");
+        return;
+    }
+    for codec in ["pcm_s16le", "pcm_s24le", "pcm_s24be", "pcm_s32le", "pcm_f32le", "pcm_f64le"] {
+        let clip = common::temp_dir().join(format!("s_{codec}.mp4"));
+        let made = std::process::Command::new("ffmpeg").args(["-y", "-v", "error", "-f", "lavfi", "-i", "sine=f=440:r=48000:d=1", "-ac", "2", "-c:a", codec]).arg(&clip).status().unwrap();
+        assert!(made.success(), "{codec}");
+        let mut dec = rustdecoder::audio::AudioDecoder::open(&clip).unwrap_or_else(|e| panic!("{codec}: {e}")).expect("a sound track");
+        assert!((dec.info().duration - 1.0).abs() < 0.001, "{codec}: {} s", dec.info().duration);
+        let (ours, theirs) = (dec.decode_all().unwrap().1, common::av::ffmpeg_audio(&clip));
+        assert_eq!(ours.len(), theirs.len(), "{codec}: length");
+        assert!(ours == theirs, "{codec}: samples");
+    }
+}
+
+/// QuickTime writes 1 as the sample size of uncompressed sound and says the frame's size in the sample description only.
+#[test]
+fn quicktime_uncompressed_sound_is_read_whole() {
+    fn bx(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        [&(payload.len() as u32 + 8).to_be_bytes()[..], kind, payload].concat()
+    }
+    fn be(vals: &[u32]) -> Vec<u8> {
+        vals.iter().flat_map(|v| v.to_be_bytes()).collect()
+    }
+    // stereo, 48 kHz, two chunks of 100 frames
+    for (fourcc, version, frame) in [(b"sowt", 0u16, 4usize), (b"twos", 0, 4), (b"in24", 1, 6), (b"fl32", 1, 8)] {
+        let pcm: Vec<u8> = (0..200 * frame).map(|i| i as u8).collect();
+        let mut entry = vec![0, 0, 0, 0, 0, 0, 0, 1];
+        entry.extend([version, 0, 0, 0, 2, 16, 0, 0].iter().flat_map(|v: &u16| v.to_be_bytes()));
+        entry.extend(be(&[48000 << 16]));
+        if version == 1 {
+            entry.extend(be(&[1, frame as u32 / 2, frame as u32, 2]));
+        }
+        let stbl = [
+            bx(b"stsd", &[be(&[0, 1]), bx(fourcc, &entry)].concat()),
+            bx(b"stts", &be(&[0, 1, 200, 1])),
+            bx(b"stsc", &be(&[0, 1, 1, 100, 1])),
+            bx(b"stsz", &be(&[0, 1, 200])),
+            bx(b"stco", &be(&[0, 2, 8, 8 + 100 * frame as u32])),
+        ]
+        .concat();
+        let hdlr = bx(b"hdlr", &[&be(&[0])[..], b"mhlrsoun", &be(&[0, 0, 0])].concat());
+        let mdia = bx(b"mdia", &[bx(b"mdhd", &be(&[0, 0, 0, 48000, 200, 0])), hdlr, bx(b"minf", &bx(b"stbl", &stbl))].concat());
+        let tkhd = bx(b"tkhd", &be(&[1, 0, 0, 1, 0, 200, 0, 0, 0, 0, 0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000, 0, 0]));
+        let moov = bx(b"moov", &[bx(b"mvhd", &be(&[0, 0, 0, 48000, 200])), bx(b"trak", &[tkhd, mdia].concat())].concat());
+        let mut file = std::io::Cursor::new([bx(b"mdat", &pcm), moov].concat());
+
+        let name = String::from_utf8_lossy(fourcc);
+        let m = mp4::read(&mut file).unwrap();
+        let a = &m.tracks[0];
+        let got: Vec<(i64, u32)> = a.samples.iter().map(|s| (s.pts, s.size)).collect();
+        assert_eq!(got, [(0, 100 * frame as u32), (100, 100 * frame as u32)], "{name}");
+        let (mut buf, mut all) = (Vec::new(), Vec::new());
+        for i in 0..a.samples.len() {
+            a.read_sample(&mut file, i, &mut buf).unwrap();
+            all.extend_from_slice(&buf);
+        }
+        assert_eq!(all, pcm, "{name}");
+    }
+}
+
+/// The field for the rate in an MP4 ends at 65535 Hz.
+#[test]
+fn mp4_sound_of_96_khz_plays_as_in_ffmpeg() {
+    if !common::have_ffmpeg() {
+        eprintln!("skipped: ffmpeg not found");
+        return;
+    }
+    let clip = common::temp_dir().join("s_96khz.mp4");
+    let made = std::process::Command::new("ffmpeg").args(["-y", "-v", "error", "-f", "lavfi", "-i", "sine=f=440:r=96000:d=1", "-c:a", "pcm_s16le"]).arg(&clip).status().unwrap();
+    assert!(made.success());
+    let mut dec = rustdecoder::audio::AudioDecoder::open(&clip).unwrap().expect("a sound track");
+    assert_eq!((dec.info().sample_rate, dec.info().channels), (96000, 1));
+    assert!((dec.info().duration - 1.0).abs() < 0.001, "{} s", dec.info().duration);
+    assert!(dec.decode_all().unwrap().1 == common::av::ffmpeg_audio(&clip), "samples");
 }
 
 #[test]

@@ -30,9 +30,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::clicks::{self, ClickOutcome, ClickRequest};
-use super::model::{ApplyNote, ImageUpdate, Prepared};
+use super::model::{ApplyNote, IconId, ImageUpdate, Prepared};
 use super::shared::{Shared, bump};
 use super::traits::{Clock, IconPixels, OwnerSend, Raw, Relay, Relayed};
+use crate::tray_wire::click::HostEvent;
 use crate::tray_wire::forward::{Method, Outcome, reply_for};
 use crate::tray_wire::notify::{BalloonKind, Nim, NotifyIconRequest};
 use crate::tray_wire::rect::{IconRectQuery, RectPacking, pack_reply};
@@ -62,14 +63,26 @@ pub struct Core {
     clock: Box<dyn Clock>,
     /// Log lines still allowed for requests about icons the host never saw ([`UNKNOWN_LINES`] at the start).
     unknown_lines_left: AtomicU32,
+    /// See [`TIMEOUT_LINES`].
+    timeout_lines_left: AtomicU32,
     /// Answers the taskbar's own questions of `SHAppBarMessage` when there is no Explorer to pass them to (shell mode, issue 4468).
     /// Given by the window code ([`Core::set_appbar_server`]); the tests give none, so they never read this PC's screen.
     appbar: std::sync::OnceLock<Box<dyn super::appbar_server::AppBarServer + Send + Sync>>,
+    /// Which programs' bars hide themselves at which screen edge, kept here when there is no Explorer to keep it.
+    autohide_bars: super::appbar_server::AutoHideBars,
+    /// Balloons asked for while there was no Explorer to show them, and when (issue 5856). See [`Core::end_unshown_balloons`].
+    unshown_balloons: parking_lot::Mutex<Vec<(IconId, u64)>>,
 }
+
+/// How long after an unshown balloon its owner is told that it timed out: what Windows shows one for by default.
+pub const UNSHOWN_BALLOON_MS: u64 = 5_000;
 
 /// How many requests about unknown icons are described in the log in one run: enough to name every owner of a first run (it counted
 /// 7), few enough that a program that keeps deleting an icon it never added cannot fill the log.
 pub const UNKNOWN_LINES: u32 = 40;
+
+/// How many messages Explorer did not take in time are named in the log per run.
+const TIMEOUT_LINES: u32 = 20;
 
 /// What the own step (step 3) says about an icon request.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -78,11 +91,13 @@ struct Own {
     answer: bool,
     /// The request was an add and the icon was new to the model.
     new_icon: bool,
+    /// The icon the request stored a balloon for.
+    balloon: Option<IconId>,
 }
 
 impl Core {
     pub fn new(shared: Arc<Shared>, cfg: CoreConfig, relay: Box<dyn Relay>, pixels: Box<dyn IconPixels>, owners: Arc<dyn OwnerSend>, clock: Box<dyn Clock>) -> Core {
-        Core { shared, cfg, relay, pixels, owners, clock, unknown_lines_left: AtomicU32::new(UNKNOWN_LINES), appbar: std::sync::OnceLock::new() }
+        Core { shared, cfg, relay, pixels, owners, clock, unknown_lines_left: AtomicU32::new(UNKNOWN_LINES), timeout_lines_left: AtomicU32::new(TIMEOUT_LINES), appbar: std::sync::OnceLock::new(), autohide_bars: Default::default(), unshown_balloons: Default::default() }
     }
 
     /// See the `appbar` field. Set once, before the window exists.
@@ -117,7 +132,10 @@ impl Core {
             Relayed::Done(outcome) => {
                 match outcome {
                     Outcome::Delivered(_) | Outcome::Posted => bump(&c.forwarded),
-                    Outcome::TimedOut => bump(&c.forward_timed_out),
+                    Outcome::TimedOut => {
+                        bump(&c.forward_timed_out);
+                        self.say_timed_out(dw_data, raw.wparam as isize);
+                    }
                     Outcome::TargetGone => bump(&c.forward_target_gone),
                 }
                 // (only an answer from Explorer is a verdict; a timeout or a vanished window says nothing about the request)
@@ -136,12 +154,20 @@ impl Core {
         // (shell mode: nobody else can tell a program where the taskbar is; issue 4468)
         let served = match (&relayed, &parsed) {
             (Relayed::NoTarget, Ok(TrayRequest::AppBar(req))) if !self.cfg.log_only => match self.appbar.get() {
-                Some(server) => self.guarded(|| super::appbar_server::answer(server.as_ref(), req)).flatten(),
+                Some(server) => self.guarded(|| super::appbar_server::answer(server.as_ref(), &self.autohide_bars, req)).flatten(),
                 None => None,
             },
             _ => None,
         };
         let own = self.guarded(|| self.own_step(parsed, verdict)).flatten();
+        if matches!(relayed, Relayed::NoTarget)
+            && let Some(id) = own.and_then(|o| o.balloon)
+        {
+            let now = self.clock.now_ms();
+            let mut list = self.unshown_balloons.lock();
+            list.retain(|(i, _)| *i != id);
+            list.push((id, now));
+        }
         match relayed {
             // The one answer of Explorer's that is not passed back: its NO to an add of an icon it already has, when that icon is
             // NEW to us. The start broadcast makes every running program add its icon again; for the program that add is the first
@@ -155,6 +181,16 @@ impl Core {
             Relayed::Done(Outcome::Posted) => isize::from(own.is_some_and(|o| o.answer)),
             Relayed::Done(outcome) => reply_for(outcome),
             Relayed::NoTarget => served.unwrap_or_else(|| isize::from(own.is_some_and(|o| o.answer))),
+        }
+    }
+
+    /// Says what kind of message Explorer did not take in time, and whether it was Explorer's own, a few times per run: the taskbar
+    /// stood still meanwhile, and only that tells why (issue 2195).
+    fn say_timed_out(&self, dw_data: usize, sender: isize) {
+        if self.timeout_lines_left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
+            // (only whose it is, never which program: a user's log names no programs)
+            let shells_own = self.owners.owner_pid(sender).and_then(|pid| self.owners.owner_exe(pid)).is_some_and(|n| n.eq_ignore_ascii_case("explorer.exe"));
+            log::warn!("tray host: Explorer did not take a message in time (kind {dw_data}, its own: {shells_own})");
         }
     }
 
@@ -176,6 +212,10 @@ impl Core {
         bump(&self.shared.counters.other_messages_passed_on);
         match self.relay.relay(raw, method) {
             Relayed::Done(o) => reply_for(o),
+            // (shell mode: nobody else can say whether notifications are welcome)
+            Relayed::NoTarget if !self.cfg.log_only => {
+                self.appbar.get().and_then(|server| self.guarded(|| super::appbar_server::answer_other(server.as_ref(), raw.msg)).flatten()).unwrap_or(0)
+            }
             Relayed::NoTarget => 0,
         }
     }
@@ -201,6 +241,30 @@ impl Core {
             return ClickOutcome::UnknownIcon;
         }
         clicks::deliver(&self.shared, &*self.owners, req)
+    }
+
+    /// With no Explorer nothing shows a balloon, so nothing tells its owner that it is over, and a program that waits for that never
+    /// finishes (issue 5856: the "Safe to Remove Hardware" helper of `hotplug.dll` stayed running with its tray icon after every
+    /// eject). The owner is told the balloon timed out. Returns how many were told. Called from the host's tick.
+    pub fn end_unshown_balloons(&self) -> usize {
+        self.end_balloons_due(self.clock.now_ms())
+    }
+
+    fn end_balloons_due(&self, now_ms: u64) -> usize {
+        let mut due = Vec::new();
+        self.unshown_balloons.lock().retain(|(id, at)| {
+            let over = now_ms.saturating_sub(*at) >= UNSHOWN_BALLOON_MS;
+            if over {
+                due.push(*id);
+            }
+            !over
+        });
+        // (sent with no lock held; an icon that is gone by now is `UnknownIcon`, which is nothing)
+        for id in &due {
+            let req = ClickRequest { id: *id, event: HostEvent::BalloonTimedOut, cursor: Default::default(), icon_top_left: Default::default(), opts: Default::default() };
+            clicks::deliver(&self.shared, &*self.owners, &req);
+        }
+        due.len()
     }
 
     /// Drops the icons whose owners are gone. Returns how many.
@@ -230,7 +294,7 @@ impl Core {
                 if verdict == Some(false) {
                     bump(&c.explorer_refused);
                 }
-                Some(if self.cfg.log_only { Own { answer: self.count_step(&req), new_icon: false } } else { self.model_step(&req, verdict) })
+                Some(if self.cfg.log_only { Own { answer: self.count_step(&req), new_icon: false, balloon: None } } else { self.model_step(&req, verdict) })
             }
             Ok(TrayRequest::IconRect(_)) => {
                 // (not answered here: no packing is set, the icon is unknown to the interface, or the rectangle does not fit)
@@ -306,14 +370,18 @@ impl Core {
         if matches!(out.note, ApplyNote::ModifyUnknown | ApplyNote::DeleteUnknown | ApplyNote::VersionRefused) {
             self.say_unknown(req, verdict);
         }
-        if out.events.iter().any(|e| matches!(e, super::model::TrayEvent::Balloon(_))) {
+        let balloon = out.events.iter().find_map(|e| match e {
+            super::model::TrayEvent::Balloon(id) => Some(*id),
+            _ => None,
+        });
+        if balloon.is_some() {
             bump(&self.shared.counters.balloons);
         }
         let new_icon = req.message == Nim::Add && out.note == ApplyNote::Added;
         if new_icon && verdict == Some(false) {
             bump(&self.shared.counters.first_add_refused);
         }
-        Own { answer: out.answer, new_icon }
+        Own { answer: out.answer, new_icon, balloon }
     }
 
     /// One log line for a request about an icon the host never saw added, so that a run says WHOSE icons are missing (the counters
@@ -429,6 +497,23 @@ mod tests {
         let mut d = data(hwnd, uid, flags);
         d.icon = hicon;
         block(&req(m, d))
+    }
+
+    #[test]
+    fn a_balloon_nobody_can_show_times_out_and_one_explorer_shows_does_not() {
+        let mut d = data(1, 1, nif::MESSAGE | nif::INFO);
+        d.info = "safe to remove".into();
+        let b = block(&req(Nim::Add, d));
+        for target in [None, Some(200)] {
+            let r = rig(target, CoreConfig::default());
+            r.owners.add_window(1, 50);
+            r.core.on_copydata(DW_NOTIFY_ICON, &b, raw());
+            assert_eq!(r.core.end_balloons_due(UNSHOWN_BALLOON_MS - 1), 0, "not before its time");
+            let due = usize::from(target.is_none());
+            assert_eq!(r.core.end_balloons_due(UNSHOWN_BALLOON_MS), due);
+            assert_eq!(r.owners.sent().iter().any(|s| s.1 == 0x8005), target.is_none());
+            assert_eq!(r.core.end_balloons_due(2 * UNSHOWN_BALLOON_MS), 0, "told once");
+        }
     }
 
     #[test]
@@ -790,6 +875,55 @@ mod tests {
         assert_eq!(r.core.on_copydata(DW_NOTIFY_ICON, &[1, 2, 3], raw()), 0);
         assert_eq!(r.core.on_other(raw(), Method::Send), 0);
         assert!(r.core.shared.counters.snapshot().no_target > 0);
+    }
+
+    struct Quiet;
+    impl super::super::appbar_server::AppBarServer for Quiet {
+        fn band(&self) -> Option<(u32, crate::tray_wire::Rect)> {
+            None
+        }
+        fn write(&self, _: &crate::tray_wire::appbar::AppBarRequest, _: u32, _: crate::tray_wire::Rect) -> bool {
+            false
+        }
+        fn full_screen(&self) -> bool {
+            false
+        }
+        fn monitor(&self, _: Option<crate::tray_wire::Rect>) -> isize {
+            1
+        }
+        fn window_exists(&self, _: isize) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn only_with_no_explorer_does_this_tray_give_out_the_auto_hide_edges() {
+        let ask = |message: u32, hwnd: u32| {
+            let mut b = crate::tray_wire::appbar::tests_support::golden_v3();
+            b[0x04..0x08].copy_from_slice(&hwnd.to_le_bytes());
+            b[0x28..0x2C].copy_from_slice(&message.to_le_bytes());
+            b
+        };
+        let (get, set) = (11, 12); // ABM_GETAUTOHIDEBAREX, ABM_SETAUTOHIDEBAREX
+        let r = rig(None, CoreConfig::default());
+        r.core.set_appbar_server(Box::new(Quiet));
+        assert_eq!(r.core.on_copydata(DW_APPBAR, &ask(set, 100), raw()), 1);
+        assert_eq!(r.core.on_copydata(DW_APPBAR, &ask(set, 200), raw()), 0, "taken");
+        assert_eq!(r.core.on_copydata(DW_APPBAR, &ask(get, 0), raw()), 100);
+        r.relay.set_target(Some(300));
+        r.relay.set_outcome(Outcome::Delivered(7));
+        assert_eq!(r.core.on_copydata(DW_APPBAR, &ask(get, 0), raw()), 7, "Explorer's own answer is passed back");
+    }
+
+    #[test]
+    fn only_with_no_explorer_does_this_tray_say_whether_notifications_are_welcome() {
+        let ask = Raw { msg: 0x04EF, wparam: 0, lparam: 0 };
+        let r = rig(None, CoreConfig::default());
+        r.core.set_appbar_server(Box::new(Quiet));
+        assert_eq!(r.core.on_other(ask, Method::Send), 5);
+        r.relay.set_target(Some(300));
+        r.relay.set_outcome(Outcome::Delivered(3));
+        assert_eq!(r.core.on_other(ask, Method::Send), 3, "Explorer's own answer is passed back");
     }
 
     #[test]

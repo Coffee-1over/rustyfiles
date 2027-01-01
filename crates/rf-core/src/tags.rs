@@ -15,16 +15,23 @@ pub struct TagDef {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Tagged {
-    /// Original-case path (keys are lower-cased for case-insensitive lookup).
+    /// The path as it is written (the keys are lower case, except for a Linux disk: see `navtree::norm`).
+    #[serde(serialize_with = "path_as_text")]
     pub path: PathBuf,
     pub tags: Vec<u32>,
+}
+
+/// Writes a path into a JSON file, also one whose name is not text (Linux, `Entry::real_name`). serde refuses such a path, and with it
+/// the whole file: one tagged item would keep every tag from being saved.
+pub fn path_as_text<S: serde::Serializer>(path: &Path, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&path.to_string_lossy())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TagStore {
     pub defs: Vec<TagDef>,
-    /// Key: lower-cased absolute path.
+    /// Key: the absolute path as `navtree::norm` writes it.
     pub items: BTreeMap<String, Tagged>,
     pub next_id: u32,
     /// Set when `load` could not read an existing file (such as a lock or permission error)
@@ -89,13 +96,43 @@ impl TagStore {
         }
     }
 
+    /// The place tag `id` gets when it is moved one up (`up`) or down in the list. `None`: it stands at that end already, or is gone.
+    fn place_beside(&self, id: u32, up: bool) -> Option<(usize, usize)> {
+        let at = self.defs.iter().position(|d| d.id == id)?;
+        let to = if up { at.checked_sub(1)? } else { at + 1 };
+        (to < self.defs.len()).then_some((at, to))
+    }
+
+    pub fn can_shift(&self, id: u32, up: bool) -> bool {
+        self.place_beside(id, up).is_some()
+    }
+
+    /// Moves a tag one place in the list. Its order is the one of the sidebar, of the menus and of sorting by tag.
+    pub fn shift(&mut self, id: u32, up: bool) {
+        if let Some((at, to)) = self.place_beside(id, up) {
+            self.defs.swap(at, to);
+        }
+    }
+
     /// Deletes a tag and takes it off every item.
     pub fn remove(&mut self, id: u32) {
         self.defs.retain(|d| d.id != id);
+        self.clear_tag(id);
+    }
+
+    /// Removes tag `id` from every item that carries it while keeping the tag definition itself.
+    /// Returns how many items had `id` removed.
+    pub fn clear_tag(&mut self, id: u32) -> usize {
+        let mut removed = 0;
         for v in self.items.values_mut() {
+            let before = v.tags.len();
             v.tags.retain(|t| *t != id);
+            if v.tags.len() != before {
+                removed += 1;
+            }
         }
         self.items.retain(|_, v| !v.tags.is_empty());
+        removed
     }
 
     pub fn tags_of(&self, p: &Path) -> &[u32] {
@@ -207,8 +244,19 @@ impl TagStore {
 
     /// The tagged paths at or under one of `roots` (what a move of `roots` would carry along).
     pub fn under(&self, roots: &[PathBuf]) -> Vec<PathBuf> {
-        let roots: Vec<String> = roots.iter().map(|r| key(r)).collect();
-        self.items.iter().filter(|(k, _)| roots.iter().any(|r| is_at_or_under(k, r))).map(|(_, v)| v.path.clone()).collect()
+        // One range per root instead of looking at every tagged item for every root: a move of a
+        // whole selection asks this with as many roots as there are tagged items. Sorting the
+        // keys puts the items back in their map order and an item under two roots in it once,
+        // as the scan did; one root's range is already in that order.
+        let mut found = Vec::new();
+        for r in roots {
+            extend_keys_at_or_under(&self.items, &key(r), &mut found);
+        }
+        if roots.len() > 1 {
+            found.sort_unstable();
+            found.dedup();
+        }
+        found.into_iter().map(|k| self.items[k].path.clone()).collect()
     }
 
     /// Keep tags when a file is renamed/moved inside the app. A folder takes what is tagged
@@ -219,7 +267,7 @@ impl TagStore {
         // (the place inside the folder is read off the spelling, segment by segment, so the
         // item keeps its own letter case below the new name)
         let depth = from_key.split('\\').filter(|c| !c.is_empty()).count();
-        let keys: Vec<String> = self.items.keys().filter(|k| is_at_or_under(k, &from_key)).cloned().collect();
+        let keys: Vec<String> = keys_at_or_under(&self.items, &from_key).into_iter().cloned().collect();
         for k in keys {
             let Some(mut v) = self.items.remove(&k) else { continue };
             let spelled = v.path.to_string_lossy();
@@ -229,7 +277,7 @@ impl TagStore {
             v.path = if inside.is_empty() {
                 to.to_path_buf()
             } else {
-                PathBuf::from(format!("{}\\{}", to.to_string_lossy().trim_end_matches(['\\', '/']), inside.join("\\")))
+                to.join(inside.iter().collect::<PathBuf>())
             };
             // a stale item already at the new place keeps its tags too, as in `rekey`
             let e = self.items.entry(key(&v.path)).or_insert_with(|| Tagged { path: v.path.clone(), tags: Vec::new() });
@@ -239,6 +287,19 @@ impl TagStore {
                     e.tags.push(t);
                 }
             }
+        }
+    }
+
+    /// [`TagStore::moved`] for the items of one batch, which may take each other's names (two that swap, numbers that shift by one):
+    /// each goes to a name no item can have first, so that no two of them ever share a place and mix their tags.
+    pub fn moved_together(&mut self, pairs: &[(PathBuf, PathBuf)]) {
+        let pairs: Vec<&(PathBuf, PathBuf)> = pairs.iter().filter(|(from, _)| self.holds(from)).collect();
+        let aside = |i: usize| pairs[i].0.with_file_name(format!("\0{i}"));
+        for (i, (from, _)) in pairs.iter().enumerate() {
+            self.moved(from, &aside(i));
+        }
+        for (i, (_, to)) in pairs.iter().enumerate() {
+            self.moved(&aside(i), to);
         }
     }
 
@@ -274,6 +335,12 @@ impl TagStore {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        self.save_if(path, || true)
+    }
+
+    /// A background writer can get its turn after a newer edit (#1633). Check again with the
+    /// save lock held, just before replacing the file.
+    pub fn save_if(&self, path: &Path, current: impl FnOnce() -> bool) -> std::io::Result<()> {
         if self.unreadable {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -289,9 +356,37 @@ impl TagStore {
         let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), *n));
         // never replace the real file with an empty one if serialization fails
         let bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
-        std::fs::write(&tmp, bytes)?;
-        std::fs::rename(tmp, path)
+        crate::write_flushed(&tmp, bytes)?;
+        if current() {
+            std::fs::rename(tmp, path)
+        } else {
+            std::fs::remove_file(tmp)
+        }
     }
+}
+
+/// The keys at or under `root`, in map order, without looking at the others: the item itself,
+/// then the range below it, as `tagged_in` and `forget` already read a folder. The two are read
+/// apart because a neighbour such as `c:\work.txt` sorts between `c:\work` and `c:\work\a.txt`
+/// and is not under it. A root that keeps its separator (a drive root, `c:\`) is the start of
+/// its own range, itself included.
+fn keys_at_or_under<'a>(items: &'a BTreeMap<String, Tagged>, root: &str) -> Vec<&'a String> {
+    let mut keys = Vec::new();
+    extend_keys_at_or_under(items, root, &mut keys);
+    keys
+}
+
+fn extend_keys_at_or_under<'a>(items: &'a BTreeMap<String, Tagged>, root: &str, keys: &mut Vec<&'a String>) {
+    let mut under = root.to_string();
+    if !under.ends_with('\\') {
+        under.push('\\');
+    }
+    if under != root
+        && let Some((k, _)) = items.get_key_value(root)
+    {
+        keys.push(k);
+    }
+    keys.extend(items.range(under.clone()..).take_while(|(k, _)| k.starts_with(&under)).map(|(k, _)| k));
 }
 
 /// Whether the key `k` is the key `root` or lies under it (both as [`key`] makes them).
@@ -355,6 +450,53 @@ pub fn moved_to(tagged: &[PathBuf], pairs: &[(PathBuf, PathBuf)]) -> Vec<(PathBu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tagging "Notes.txt" tagged "notes.txt" beside it too, which is another file on Linux.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_whose_name_is_not_text_does_not_keep_the_tags_from_being_saved() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let odd = PathBuf::from(std::ffi::OsStr::from_bytes(b"/home/caf\xe9.txt"));
+        let mut s = TagStore::default();
+        s.toggle(&[odd.clone(), "/home/a.txt".into()], 1);
+        let back: TagStore = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert!(back.has(&odd, 1) && back.has(Path::new("/home/a.txt"), 1));
+    }
+
+    #[test]
+    fn a_tag_moves_one_place_and_stops_at_the_ends() {
+        let mut s = TagStore::default();
+        s.defs.clear();
+        let ids: Vec<u32> = ["a", "b", "c"].iter().map(|n| s.add(n, 1)).collect();
+        let order = |s: &TagStore| s.defs.iter().map(|d| d.name.clone()).collect::<String>();
+        assert!(!s.can_shift(ids[0], true) && s.can_shift(ids[0], false) && !s.can_shift(ids[2], false));
+        s.shift(ids[2], true);
+        assert_eq!(order(&s), "acb");
+        s.shift(ids[2], true);
+        s.shift(ids[2], true);
+        assert_eq!(order(&s), "cab", "at the top it stays");
+        s.shift(ids[1], false);
+        s.shift(99, true);
+        assert_eq!(order(&s), "cab", "at the end too, and an unknown tag moves nothing");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn files_that_differ_in_case_have_their_own_tags_on_linux() {
+        let (big, small) = (PathBuf::from("/home/ali/Notes.txt"), PathBuf::from("/home/ali/notes.txt"));
+        let mut t = TagStore::default();
+        t.toggle(&[big.clone()], 1);
+        assert_eq!((t.tags_of(&big), t.tags_of(&small)), (&[1][..], &[][..]));
+        t.toggle(&[small.clone()], 2);
+        assert_eq!(t.tagged_in(Path::new("/home/ali/")).count(), 2);
+        t.moved(&small, Path::new("/home/ali/old/notes.txt"));
+        assert_eq!((t.tags_of(&big), t.tags_of(Path::new("/home/ali/old/notes.txt"))), (&[1][..], &[2][..]));
+        // a file written before, with its keys in lower case, is read the same
+        let old = TagStore { items: BTreeMap::from([("\\home\\ali\\notes.txt".to_string(), Tagged { path: big.clone(), tags: vec![1] })]), ..Default::default() };
+        let mut old: TagStore = serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
+        old.rekey();
+        assert_eq!((old.tags_of(&big), old.tags_of(&small)), (&[1][..], &[][..]));
+    }
 
     #[test]
     #[cfg_attr(not(windows), ignore = "Windows paths and APIs; a Unix test comes when the Mac port uses this")]
@@ -424,7 +566,19 @@ mod tests {
         assert!(names(r"C:\Nothing").is_empty() && names(r"E:\").is_empty());
     }
 
+    /// On Linux the item's new path was written with backslashes, so its tag's list opened nothing.
     #[test]
+    fn an_item_in_a_renamed_folder_keeps_a_path_that_opens() {
+        let top = std::env::temp_dir();
+        let inside = |folder: &str| top.join(folder).join("Sub").join("deep.txt");
+        let mut s = TagStore::default();
+        s.toggle(&[inside("Work")], 5);
+        s.moved(&top.join("Work"), &top.join("Jobs"));
+        assert_eq!(s.paths_with(5)[0].as_os_str(), inside("Jobs").as_os_str());
+    }
+
+    #[test]
+    #[cfg_attr(not(windows), ignore = "Windows paths")]
     fn renaming_a_folder_keeps_the_tags_of_what_is_inside_it() {
         let p = |x: &str| PathBuf::from(x);
         let mut s = TagStore::default();
@@ -434,6 +588,55 @@ mod tests {
         now.sort();
         assert_eq!(now, [r"C:\Jobs", r"C:\Jobs\Sub\deep.txt", r"C:\Jobs\a.txt", r"C:\Jobs\long.txt", r"C:\Workshop\b.txt"]);
         assert!(s.has(Path::new(r"C:\Jobs\a.txt"), 5) && !s.has(Path::new(r"C:\Work\a.txt"), 5));
+    }
+
+    #[test]
+    fn items_renamed_together_keep_their_own_tags() {
+        let dir = Path::new(if cfg!(windows) { r"C:\Work" } else { "/work" });
+        let pairs = |list: &[(&str, &str)]| -> Vec<(PathBuf, PathBuf)> { list.iter().map(|(from, to)| (dir.join(from), dir.join(to))).collect() };
+        let mut s = TagStore::default();
+        s.toggle(&[dir.join("1"), dir.join("a")], 1);
+        s.toggle(&[dir.join("2"), dir.join("a").join("in.txt")], 2);
+        // shifted by one, onto each other; "3" has no tag, and a folder and a file swap
+        s.moved_together(&pairs(&[("1", "2"), ("2", "3"), ("3", "4"), ("a", "b"), ("b", "a")]));
+        let tags = |s: &TagStore, name: &str| s.tags_of(&dir.join(name)).to_vec();
+        assert_eq!(["1", "2", "3", "4", "a", "b"].map(|n| tags(&s, n)), [vec![], vec![1], vec![2], vec![], vec![], vec![1]]);
+        assert_eq!(s.tags_of(&dir.join("b").join("in.txt")), [2]);
+        assert_eq!(s.items.len(), 4);
+        // and back
+        s.moved_together(&pairs(&[("2", "1"), ("3", "2"), ("4", "3"), ("b", "a"), ("a", "b")]));
+        assert_eq!(["1", "2", "3", "a"].map(|n| tags(&s, n)), [vec![1], vec![2], vec![], vec![1]]);
+    }
+
+    #[test]
+    fn a_neighbour_whose_name_only_begins_the_same_is_not_under_a_folder() {
+        // `Work.txt` and `Work-2` sort between `Work` and what is inside it, so reading the
+        // folder as one range from its own name would take them along on a move.
+        let base = Path::new(if cfg!(windows) { r"C:\" } else { "/" });
+        let work = base.join("Work");
+        let mut s = TagStore::default();
+        s.toggle(
+            &[work.clone(), work.join("a.txt"), work.join("sub").join("deep.txt"), base.join("Work.txt"), base.join("Work-2").join("c.txt"), base.join("Workshop").join("b.txt")],
+            5,
+        );
+        // roots that overlap give each item once, in the order the items are kept in
+        assert_eq!(s.under(&[work.clone(), work.join("sub"), work.join("a.txt")]), [work.clone(), work.join("a.txt"), work.join("sub").join("deep.txt")]);
+        assert_eq!(s.under(&[base.to_path_buf()]).len(), 6, "everything is under the root of the disk");
+        s.moved(&work, &base.join("Jobs"));
+        let mut now: Vec<String> = s.paths_with(5).iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        now.sort();
+        let spelled = |p: PathBuf| p.to_string_lossy().into_owned();
+        assert_eq!(
+            now,
+            [
+                spelled(base.join("Jobs")),
+                spelled(base.join("Jobs").join("a.txt")),
+                spelled(base.join("Jobs").join("sub").join("deep.txt")),
+                spelled(base.join("Work-2").join("c.txt")),
+                spelled(base.join("Work.txt")),
+                spelled(base.join("Workshop").join("b.txt")),
+            ]
+        );
     }
 
     #[test]
@@ -524,6 +727,28 @@ mod tests {
     }
 
     #[test]
+    fn a_late_save_does_not_bring_back_an_older_tag() {
+        let dir = std::env::temp_dir().join(format!("rf-tags-1633-{}", std::process::id()));
+        let file = dir.join("tags.json");
+        let item = dir.join("item.txt");
+        let mut first = TagStore::default();
+        let id = first.add("Draft", 0x123456);
+        first.toggle(std::slice::from_ref(&item), id);
+        let mut last = first.clone();
+        last.rename(id, "Published");
+        last.clear(std::slice::from_ref(&item));
+
+        // Both workers passed their initial check. The newer one reached the save lock first.
+        last.save_if(&file, || true).unwrap();
+        first.save_if(&file, || false).unwrap();
+        let saved = TagStore::load(&file);
+        assert_eq!(saved.def(id).unwrap().name, "Published");
+        assert!(!saved.has(&item, id));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     #[cfg(windows)]
     fn an_unreadable_store_is_not_overwritten_on_save() {
         use std::os::windows::fs::OpenOptionsExt;
@@ -598,5 +823,24 @@ mod tests {
         // a tagged child inside the cleared folder and an unselected sibling keep their tags
         assert_eq!(s.tags_of(&inside), &[4]);
         assert_eq!(s.tags_of(&other), &[5]);
+    }
+
+    #[test]
+    fn clear_tag_removes_only_that_tag_from_all_items_and_keeps_definition() {
+        let p = |x: &str| PathBuf::from(x);
+        let mut s = TagStore::default();
+        let a = p(r"C:\Work\a.txt");
+        let b = p(r"C:\Work\b.txt");
+        let c = p(r"C:\Work\c.txt");
+        s.toggle(&[a.clone(), b.clone()], 1);
+        s.toggle(&[b.clone(), c.clone()], 2);
+
+        assert_eq!(s.clear_tag(1), 2);
+        assert!(s.def(1).is_some(), "the tag definition stays");
+        assert!(s.paths_with(1).is_empty());
+        assert!(!s.items.contains_key(&key(&a)), "entry with no tags left is pruned");
+        assert_eq!(s.tags_of(&b), &[2], "other tags on the same file stay");
+        assert_eq!(s.tags_of(&c), &[2]);
+        assert_eq!(s.clear_tag(1), 0);
     }
 }

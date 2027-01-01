@@ -460,6 +460,20 @@ impl Resize {
     }
 }
 
+/// How long the content of a panel fades when another panel takes its place, and how long the new one's content takes to come in, ms.
+pub const GLIDE_OUT_MS: u64 = 150;
+pub const GLIDE_IN_MS: u64 = 200;
+
+/// The opacity of the leaving panel's content and tint, `ms` after the new panel's glass took over (what it gives up, the new one gains).
+pub fn glide_out(ms: u64) -> f32 {
+    1.0 - smoothstep(0.0, GLIDE_OUT_MS as f32, ms as f32)
+}
+
+/// The opacity of the new panel's content, `ms` after it took the glass over: both contents are there for a while, one through the other.
+pub fn glide_in(ms: u64) -> f32 {
+    smoothstep(0.0, GLIDE_IN_MS as f32, ms as f32)
+}
+
 /// A glass kept inside its window (a swing that would leave it, after a change in mid flight, is cut at the window's edge).
 pub fn glass_in(glass: FRect, window: Rect) -> FRect {
     let (g, w) = (edges(glass), edges_of(window));
@@ -533,6 +547,13 @@ impl Run {
         self.motion.remaining_ms(now)
     }
 
+    /// The panel takes over the glass of another one that stands: its own is grown already, and only its size changes ([`Resize`]).
+    /// A later closing animates as it always does.
+    pub fn start_grown(&mut self, now: u64) {
+        self.motion.open(now, false);
+        self.phase = Phase::Running;
+    }
+
     /// The panel is put away.
     pub fn begin_close(&mut self, now: u64) -> Shrink {
         if self.phase != Phase::Running {
@@ -547,10 +568,11 @@ impl Run {
     /// The island's own glass has none, so the wash comes in WITH the growth (`u`, the glass's progress) and is gone again at the end of
     /// a closing: at the first and the last frame the grown glass is the island's glass and nothing else, and there is no step in its
     /// tone where one glass takes over from the other. While the glass is only starting (`Arming`) or the island is home, nothing is
-    /// drawn. A glass that never came (`glass_fallback`) shows the plain fill whole, since it is all there is.
+    /// drawn. A glass that never came (`glass_fallback`) shows the plain fill whole, since it is all there is; also when it is home, until
+    /// the window goes: the island paints its own fill in a frame of its own, and with this one gone first its row stood on nothing.
     pub fn wash_alpha(&self, u: f32, glass_fallback: bool) -> f32 {
         match self.phase {
-            Phase::Running if glass_fallback => 1.0,
+            Phase::Running | Phase::Closed if glass_fallback => 1.0,
             Phase::Running => u.clamp(0.0, 1.0),
             Phase::Arming | Phase::Closed => 0.0,
         }
@@ -592,6 +614,21 @@ mod tests {
     /// A panel of the right island: 380 wide, its bottom right corner where the island's is.
     fn glass_of(height: i32) -> Rect {
         Rect::new(1500, 1300 - height, 1880, 1300)
+    }
+
+    /// One panel takes the place of another: the old content goes first, the new one comes in, and the new panel shrinks home later
+    /// like any other.
+    #[test]
+    fn a_panel_that_takes_over_stands_grown_at_once_and_still_closes_with_a_motion() {
+        assert_eq!((glide_out(0), glide_out(GLIDE_OUT_MS), glide_out(5_000)), (1.0, 0.0, 0.0));
+        assert_eq!((glide_in(0), glide_in(GLIDE_IN_MS), glide_in(5_000)), (0.0, 1.0, 1.0));
+        assert!(glide_out(40) < glide_out(20) && glide_in(40) > glide_in(20));
+        let mut run = Run::new(true);
+        run.start_grown(1_000);
+        assert_eq!((run.s_at(1_000), run.moving(1_000)), (1.0, false));
+        assert!(matches!(run.settle(1_000), Arrival::Opened));
+        let Shrink::Shrinking { from, remaining_ms } = run.begin_close(2_000) else { panic!("it has a glass to shrink") };
+        assert_eq!((from, remaining_ms), (1.0, CLOSE_MS));
     }
 
     fn fr(r: Rect) -> FRect {
@@ -874,7 +911,8 @@ mod tests {
                     assert!(inside(&p, mx, my), "{dpi} {side:?} s={}", f.s);
                     assert!(!inside(&p, mx, f.rect[1] as i32 - 4), "{dpi} {side:?} s={}: above the glass is not ours", f.s);
                     let b = hit::bounds(&p).unwrap();
-                    assert!(Rect::new(0, 0, w, h).covers(&b), "the region stays inside the window");
+                    let slack = hit::EDGE_SLACK;
+                    assert!(Rect::new(-slack, -slack, w + slack, h + slack).covers(&b), "the region stays with the window, but for its slack");
                 }
             }
         }
@@ -1029,6 +1067,7 @@ mod tests {
         r.settle(160);
         assert_eq!(r.phase, Phase::Closed);
         assert_eq!(r.wash_alpha(u(0.0), false), 0.0, "home: the island's glass is back, the wash is gone");
+        assert_eq!(r.wash_alpha(u(0.0), true), 1.0, "without glass the fill stays until the window goes, the island may not have drawn its own yet");
     }
 
     /// What the wash is at each moment of the motion for a running glass (thin, coming in with the growth) and for none (plain, whole).
